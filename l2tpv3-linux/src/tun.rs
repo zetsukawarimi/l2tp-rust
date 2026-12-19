@@ -22,6 +22,14 @@ const IFF_TUN: i16 = 0x0001;
 const IFF_TAP: i16 = 0x0002;
 const IFF_NO_PI: i16 = 0x1000;
 
+/// Ethernet minimum frame size (octets, sans FCS).
+///
+/// Physical Ethernet hardware never emits a frame smaller than this. The
+/// kernel's TAP receive path tolerates shorter frames, but
+/// [`TunInterface::write`] pads anyway so injected frames look exactly like
+/// what a physical NIC would deliver and stay robust across kernel versions.
+const ETH_ZLEN: usize = 60;
+
 /// TAP interface configuration.
 #[derive(Debug, Clone)]
 pub struct TunConfig {
@@ -204,6 +212,11 @@ impl TunInterface {
             Self::set_ipv4(&actual_name, ip)?;
         }
 
+        // Relax the kernel's martian-source check on this interface so ARP
+        // from the tunnel peer is not dropped when both tunnel ends share one
+        // network namespace (the single-host test setup). Best-effort.
+        Self::set_accept_local(&actual_name);
+
         // Owner / group.
         if let Some(uid) = config.owner {
             let ret = unsafe { libc::ioctl(fd, TUNSETOWNER, uid as libc::c_ulong) };
@@ -283,6 +296,33 @@ impl TunInterface {
         Ok(())
     }
 
+    /// Relax the kernel's martian-source check on this interface.
+    ///
+    /// When the L2TP server and client TAPs live in the same network namespace
+    /// on the same subnet (the single-host test setup), each side's IP address
+    /// is "local" from the kernel's point of view. By default the kernel treats
+    /// a frame whose source is a local address configured on a *different*
+    /// interface as a martian and silently drops it — including the ARP
+    /// requests used to resolve the peer, so name resolution never completes
+    /// and ping fails with 100% loss even though the tunnel itself is up.
+    ///
+    /// Setting `accept_local` on the TAP disables that check for this interface
+    /// only, letting the kernel process ARP (and IP) sourced from the peer.
+    /// This is best-effort: if the write fails we only warn, because the
+    /// operator can apply the equivalent sysctl manually or run the two ends in
+    /// separate network namespaces (where the issue does not arise).
+    fn set_accept_local(name: &str) {
+        let path = format!("/proc/sys/net/ipv4/conf/{}/accept_local", name);
+        if let Err(e) = std::fs::write(&path, b"1") {
+            warn!(
+                "could not set accept_local=1 on {} ({}); if both tunnel ends share one \
+                 network namespace the kernel may drop the peer's ARP and ping will fail. \
+                 Apply manually:  sudo sysctl -w net.ipv4.conf.default.accept_local=1",
+                name, e
+            );
+        }
+    }
+
     /// Get the interface name.
     pub fn name(&self) -> &str {
         &self.name
@@ -319,12 +359,28 @@ impl TunInterface {
     }
 
     /// Write one frame to the TAP interface (blocking).
+    ///
+    /// Frames shorter than [`ETH_ZLEN`] are zero-padded so they look like
+    /// frames a physical NIC would deliver. The IP/ARP layers parse by
+    /// EtherType and header fields (not frame size), so padding is invisible
+    /// to them; it just keeps the TAP behaving like real Ethernet hardware.
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        let padded;
+        let data: &[u8] = if buf.len() < ETH_ZLEN {
+            let mut v = Vec::with_capacity(ETH_ZLEN);
+            v.extend_from_slice(buf);
+            v.resize(ETH_ZLEN, 0);
+            padded = v;
+            &padded
+        } else {
+            buf
+        };
+
         let ret = unsafe {
             libc::write(
                 self.file.as_raw_fd(),
-                buf.as_ptr().cast::<libc::c_void>(),
-                buf.len(),
+                data.as_ptr().cast::<libc::c_void>(),
+                data.len(),
             )
         };
         if ret < 0 {

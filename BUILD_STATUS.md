@@ -43,7 +43,7 @@ l2tp/
 
 ```bash
 cargo check --workspace --all-targets   # 0 errors, 0 warnings
-cargo test --workspace                  # 45 passed, 0 failed
+cargo test --workspace                  # 46 passed, 0 failed
 ```
 
 The e2e test (`l2tpv3-linux/tests/e2e_loopback.rs`) exercises the full stack
@@ -132,6 +132,14 @@ Control vs data demultiplexing uses the T bit (RFC 3931 §3.2.1).
     acknowledgment of sent messages → spurious retransmission teardowns).
 12. TAP creation is now optional (`tap_name: None` / `--no-tap`), so the
     engine runs unprivileged.
+13. **Single-host ARP/martian-source drop**: when server and client TAPs share
+    one network namespace on the same subnet, the kernel silently dropped the
+    peer's ARP (source IP = local on the *other* TAP), so ping failed with 100%
+    loss even though the tunnel was up. Each TAP now sets `accept_local=1` on
+    creation (best-effort). See troubleshooting below.
+14. **Short TAP frames zero-padded to `ETH_ZLEN`** on write so injected frames
+    match what physical NICs deliver (defensive; the kernel tolerates shorter
+    frames).
 
 ## Usage
 
@@ -197,6 +205,44 @@ The engine guarantees cleanup on normal stop: the TAP is non-persistent, the
 persist flag is explicitly cleared on shutdown, and closing the fd destroys
 the interface together with its address. If an interface is ever observed
 surviving a clean stop, report it — it should not happen.
+
+### Troubleshooting: ping fails with 100% loss on a single host
+
+When the server and client run on the **same host in the same network
+namespace** (both TAPs, e.g. `l2tp0` = 10.0.0.1/24 and `l2tp1` = 10.0.0.2/24),
+the control connection and session come up, but `ping` can fail with 100% loss
+in both directions.
+
+**Cause.** The kernel treats a frame whose source IP is a *local* address
+configured on a **different** interface as a "martian" and silently drops it.
+On a single host both TAPs live in one namespace, so each side's IP (10.0.0.1 /
+10.0.0.2) is local on the *other* TAP. The ARP requests used to resolve the
+peer are therefore dropped, name resolution never completes, and ICMP never
+starts — even though tcpdump shows the frames arriving and the tunnel counters
+match.
+
+**Fix (applied automatically).** Each TAP the engine creates now sets
+`accept_local=1`, which relaxes that check for the interface only. Nothing to
+do in the normal case.
+
+If the log shows `could not set accept_local=1 ...`, apply it manually before
+starting the binaries:
+
+```bash
+sudo sysctl -w net.ipv4.conf.default.accept_local=1
+```
+
+**Alternative.** Run the two ends in separate network namespaces. The issue
+cannot arise there (each namespace sees only one address on the subnet), and it
+mirrors a real two-machine deployment:
+
+```bash
+# server in one netns, client in another, joined by a veth for the UDP tunnel
+sudo ip netns add srvns && sudo ip netns add clins
+# ... assign veth addresses, then:
+sudo ip netns exec srvns ./target/release/l2tpv3-server --bind 192.168.100.1:1701 --tap srv-tap
+sudo ip netns exec clins ./target/release/l2tpv3-client --server 192.168.100.1:1701 --tap cli-tap
+```
 
 ## Known limitations / next steps
 
