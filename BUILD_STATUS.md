@@ -135,22 +135,35 @@ Control vs data demultiplexing uses the T bit (RFC 3931 §3.2.1).
 
 ## Usage
 
-### Server (LNS, requires root/CAP_NET_ADMIN for the TAP)
+Build as a regular user, then run the binaries with `sudo` (only the TAP
+setup needs `CAP_NET_ADMIN`; cargo itself does not). Do **not** use
+`sudo cargo run` — rustup toolchains are installed per user, so root has no
+default toolchain and cargo fails to start.
+
+### Server (LNS)
 
 ```bash
-sudo cargo run -p l2tpv3-example --bin l2tpv3-server -- \
-  --bind 0.0.0.0:1701 --tap l2tp0 --tap-mtu 9000
+cargo build --release -p l2tpv3-example
+sudo ./target/release/l2tpv3-server --bind 0.0.0.0:1701 --tap l2tp0 --tap-mtu 9000
 ```
 
 ### Client (LAC)
 
 ```bash
-sudo cargo run -p l2tpv3-example --bin l2tpv3-client -- \
-  --server 192.168.1.100:1701 --tap l2tp1
+cargo build --release -p l2tpv3-example
+sudo ./target/release/l2tpv3-client --server 192.168.1.100:1701 --tap l2tp1
 ```
 
-Both accept `--no-tap` to run without privileged TAP setup (frames are then
-surfaced as `EngineEvent::EthernetRx` only — useful for testing).
+Note: use a different `--tap` name per endpoint when running both on the
+same host. Each side needs its own subnet on the TAP, e.g.:
+
+```bash
+sudo ip addr add 10.0.0.1/24 dev l2tp0   # server side
+sudo ip addr add 10.0.0.2/24 dev l2tp1   # client side
+```
+
+Both binaries accept `--no-tap` to run without privileged TAP setup (frames
+are then surfaced as `EngineEvent::EthernetRx` only — useful for testing).
 
 Unprivileged end-to-end verification:
 
