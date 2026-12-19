@@ -28,7 +28,12 @@ pub const ETH_MAX_FRAME: usize = 1518;
 /// Jumbo Ethernet frame size.
 pub const ETH_JUMBO_FRAME: usize = 9000;
 
-/// Minimum Ethernet frame size (without FCS).
+/// Minimum Ethernet frame size on physical media (without FCS).
+///
+/// NOT enforced for virtual interfaces: TAP/veth carry unpadded short
+/// frames — e.g. ARP requests are 42 bytes there. Physical NICs pad to
+/// this size on transmit; virtual interfaces do not, so enforcing the wire
+/// minimum would drop all ARP traffic.
 pub const ETH_MIN_FRAME: usize = 60;
 
 /// Ethernet header size (dst MAC + src MAC + EtherType).
@@ -122,12 +127,17 @@ impl EthernetPwConfig {
     }
 
     /// Validate an Ethernet frame.
+    ///
+    /// The lower bound is the Ethernet header size (14 bytes), not the
+    /// physical-layer minimum of 60: virtual interfaces such as TAP do not
+    /// pad short frames (ARP requests are 42 bytes on them), so enforcing
+    /// the wire minimum would drop all ARP traffic.
     pub fn validate_frame(&self, frame: &[u8]) -> CodecResult<()> {
-        if frame.len() < ETH_MIN_FRAME {
+        if frame.len() < ETH_HEADER_SIZE {
             return Err(CodecError::InvalidAvp(format!(
                 "frame too small: {} < {}",
                 frame.len(),
-                ETH_MIN_FRAME
+                ETH_HEADER_SIZE
             )));
         }
         if frame.len() > self.mtu {
@@ -416,8 +426,20 @@ mod tests {
     #[test]
     fn test_frame_too_small_rejected() {
         let pw = EthernetPw::new(EthernetPwConfig::default());
-        let short = Bytes::from_static(&[0xFF; 18]);
+        let short = Bytes::from_static(&[0xFF; 10]); // < ETH_HEADER_SIZE
         assert!(pw.encapsulate(None, short).is_err());
+    }
+
+    #[test]
+    fn test_arp_sized_frame_accepted() {
+        // ARP requests are 42 bytes on virtual interfaces (no padding to
+        // the physical 60-byte minimum). They must pass validation.
+        let pw = EthernetPw::new(EthernetPwConfig::default());
+        let mut arp = vec![0u8; 42];
+        arp[0..6].copy_from_slice(&[0xFF; 6]); // broadcast
+        arp[12..14].copy_from_slice(&[0x08, 0x06]); // ARP EtherType
+        let frame = Bytes::from(arp);
+        assert!(pw.encapsulate(None, frame).is_ok());
     }
 
     #[test]

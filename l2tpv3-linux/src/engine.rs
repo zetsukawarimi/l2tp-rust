@@ -29,6 +29,15 @@ use crate::{
 /// Maximum UDP datagram size we handle (jumbo frames + overhead).
 const MAX_DATAGRAM: usize = 65536;
 
+/// Whether an I/O error is transient (signal interruption) and the
+/// operation should be retried instead of aborting the reader thread.
+fn is_transient_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+    )
+}
+
 /// Main L2TPv3 engine.
 pub struct L2tpEngine {
     config: EngineConfig,
@@ -177,6 +186,11 @@ impl L2tpEngine {
         // promptly on shutdown; when the thread exits it drops its Arc, the
         // fd closes, and the (non-persistent) TAP interface is destroyed
         // automatically — together with its IPv4 address.
+        //
+        // Signal interruptions (EINTR) and WouldBlock are retried, never
+        // treated as fatal: a dying reader thread would stop draining the
+        // fd, overflowing the kernel TAP queue (tx_drops) and silently
+        // killing all traffic in this direction.
         if let Some(tap) = self.tap.clone() {
             let event_tx = self.event_tx.clone();
             let stop = self.tap_stop.clone();
@@ -195,11 +209,11 @@ impl L2tpEngine {
                         };
                         let pr = unsafe { libc::poll(&mut pfd, 1, 100) };
                         if pr < 0 {
-                            // fd closed (engine shutdown) or fatal error.
-                            debug!(
-                                "TAP poll stopped: {}",
-                                std::io::Error::last_os_error()
-                            );
+                            let err = std::io::Error::last_os_error();
+                            if is_transient_io_error(&err) {
+                                continue; // signal interruption — retry
+                            }
+                            warn!("TAP reader stopped (poll): {}", err);
                             break;
                         }
                         if pr == 0 {
@@ -213,8 +227,11 @@ impl L2tpEngine {
                                     break;
                                 }
                             }
-                            Err(e) => {
-                                debug!("TAP read stopped: {}", e);
+                            Err(err) => {
+                                if is_transient_io_error(&err) {
+                                    continue; // signal interruption — retry
+                                }
+                                warn!("TAP reader stopped (read): {}", err);
                                 break;
                             }
                         }
@@ -375,7 +392,7 @@ impl L2tpEngine {
             match DataMessage::decode(&mut buf, cookie_len) {
                 Ok(msg) => {
                     if let Err(e) = session.receive_message(msg).await {
-                        debug!(session_id, "data message rejected: {}", e);
+                        warn!(session_id, "data message rejected: {}", e);
                     }
                 }
                 Err(e) => debug!(session_id, "failed to decode data message: {}", e),
@@ -545,19 +562,40 @@ impl L2tpEngine {
     /// case for this implementation) we forward to the first established
     /// session found.
     async fn handle_tap_frame(&self, frame: Bytes) {
-        let managers = self.session_managers.read().await;
-        for mgr in managers.values() {
-            let sessions = mgr.list_sessions().await;
-            for session in sessions {
-                if session.is_established().await {
-                    if let Err(e) = session.send_frame(frame.clone()).await {
-                        debug!("failed to send TAP frame: {}", e);
+        // Select the target session while holding the lock, then send
+        // without it: a slow/dead peer must not stall the whole engine.
+        let mut target: Option<Arc<DataSession>> = None;
+        {
+            let managers = self.session_managers.read().await;
+            'outer: for mgr in managers.values() {
+                let sessions = mgr.list_sessions().await;
+                for session in sessions {
+                    if session.is_established().await {
+                        target = Some(session);
+                        break 'outer;
                     }
-                    return;
                 }
             }
         }
-        debug!("TAP frame dropped: no established session");
+
+        match target {
+            Some(session) => {
+                if let Err(e) = session.send_frame(frame.clone()).await {
+                    warn!(
+                        session_id = session.local_session_id(),
+                        len = frame.len(),
+                        "TAP frame send failed: {}",
+                        e
+                    );
+                }
+            }
+            None => {
+                warn!(
+                    len = frame.len(),
+                    "TAP frame dropped: no established session"
+                );
+            }
+        }
     }
 
     /// Handle a control-plane command.
