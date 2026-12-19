@@ -183,6 +183,21 @@ Unprivileged end-to-end verification:
 cargo test -p l2tpv3-linux --test e2e_loopback
 ```
 
+### Troubleshooting: "interface already exists"
+
+If a run fails with `interface 'l2tp0' already exists`, a previous instance
+left the interface behind (or another instance is still running). The engine
+now refuses to start in that case instead of failing cryptically. Fix:
+
+```bash
+sudo ip link del l2tp0     # destroy the leftover interface
+```
+
+The engine guarantees cleanup on normal stop: the TAP is non-persistent, the
+persist flag is explicitly cleared on shutdown, and closing the fd destroys
+the interface together with its address. If an interface is ever observed
+surviving a clean stop, report it — it should not happen.
+
 ## Known limitations / next steps
 
 1. **MAC learning/forwarding**: a single TAP forwards to the first
