@@ -31,6 +31,11 @@ struct Args {
     #[arg(long, default_value = "9000")]
     tap_mtu: usize,
 
+    /// IPv4 address (CIDR) assigned to the TAP interface.
+    /// Removed automatically when the server stops.
+    #[arg(long, default_value = "10.0.0.1/24")]
+    tap_ipv4: String,
+
     /// Session MTU.
     #[arg(long, default_value = "9000")]
     session_mtu: usize,
@@ -74,7 +79,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if args.no_tap {
         info!("TAP: disabled");
     } else {
-        info!("TAP: {} (MTU: {})", args.tap, args.tap_mtu);
+        info!(
+            "TAP: {} (MTU: {}, IPv4: {}) — auto-removed on stop",
+            args.tap, args.tap_mtu, args.tap_ipv4
+        );
     }
     info!("Session MTU: {}", args.session_mtu);
 
@@ -91,7 +99,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .auto_session(false);
 
     if !args.no_tap {
-        builder = builder.tap_name(args.tap.clone()).tap_mtu(args.tap_mtu);
+        builder = builder
+            .tap_name(args.tap.clone())
+            .tap_mtu(args.tap_mtu)
+            .tap_ipv4(args.tap_ipv4.clone());
     } else {
         builder = builder.no_tap();
     }

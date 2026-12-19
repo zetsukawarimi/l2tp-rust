@@ -144,8 +144,17 @@ default toolchain and cargo fails to start.
 
 ```bash
 cargo build --release -p l2tpv3-example
-sudo ./target/release/l2tpv3-server --bind 0.0.0.0:1701 --tap l2tp0 --tap-mtu 9000
+sudo ./target/release/l2tpv3-server --bind 0.0.0.0:1701 --tap l2tp0
 ```
+
+On start the server automatically:
+
+- creates the TAP interface `l2tp0` (MTU 9000),
+- brings it up and assigns the IPv4 address `10.0.0.1/24`
+  (override with `--tap-ipv4 192.168.5.1/24`),
+- and on stop (Ctrl-C or SIGTERM) the interface — together with its
+  address — is destroyed automatically (non-persistent TAP; no manual
+  `ip link del` needed).
 
 ### Client (LAC)
 
@@ -154,12 +163,15 @@ cargo build --release -p l2tpv3-example
 sudo ./target/release/l2tpv3-client --server 192.168.1.100:1701 --tap l2tp1
 ```
 
-Note: use a different `--tap` name per endpoint when running both on the
-same host. Each side needs its own subnet on the TAP, e.g.:
+The client defaults to `10.0.0.2/24` on `l2tp1` (also configurable via
+`--tap-ipv4`). Use a different `--tap` name per endpoint when running both
+on the same host.
+
+With the default addresses, the tunnel is immediately testable from the
+client host once both sides are running:
 
 ```bash
-sudo ip addr add 10.0.0.1/24 dev l2tp0   # server side
-sudo ip addr add 10.0.0.2/24 dev l2tp1   # client side
+ping 10.0.0.1        # server's TAP address, through the tunnel
 ```
 
 Both binaries accept `--no-tap` to run without privileged TAP setup (frames
@@ -175,14 +187,14 @@ cargo test -p l2tpv3-linux --test e2e_loopback
 
 1. **MAC learning/forwarding**: a single TAP forwards to the first
    established session; multi-session TAPs need a forwarding table.
-2. **IP address assignment** on the TAP interface is not automated
-   (`ip addr add ...` manually for now).
-3. **IPsec**: out of scope by design; the data channel is unauthenticated.
+2. **IPsec**: out of scope by design; the data channel is unauthenticated.
    Control message authentication (§4.3) is also not implemented.
-4. **OCRQ/OCRP/OCCN** (outgoing-call flow) are parsed but rejected; only the
+3. **OCRQ/OCRP/OCCN** (outgoing-call flow) are parsed but rejected; only the
    ICRQ flow is implemented.
-5. **Retransmission of StopCCN** after close is best-effort (250ms wait);
+4. **Retransmission of StopCCN** after close is best-effort (250ms wait);
    a full §4.2 retransmission cycle on teardown is not implemented.
-6. Cookie/sequencing conventions are symmetric between our own endpoints;
+5. Cookie/sequencing conventions are symmetric between our own endpoints;
    verify against a third-party stack (e.g. Linux kernel l2tp) before
    interop claims.
+6. Only IPv4 is assigned to the TAP interface automatically (IPv6 can be
+   added manually with `ip -6 addr add ...`).

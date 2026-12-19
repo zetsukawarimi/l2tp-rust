@@ -35,6 +35,11 @@ struct Args {
     #[arg(long, default_value = "9000")]
     tap_mtu: usize,
 
+    /// IPv4 address (CIDR) assigned to the TAP interface.
+    /// Removed automatically when the client stops.
+    #[arg(long, default_value = "10.0.0.2/24")]
+    tap_ipv4: String,
+
     /// Session MTU.
     #[arg(long, default_value = "9000")]
     session_mtu: usize,
@@ -93,7 +98,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .auto_session(args.auto_session);
 
     if !args.no_tap {
-        builder = builder.tap_name(args.tap.clone()).tap_mtu(args.tap_mtu);
+        builder = builder
+            .tap_name(args.tap.clone())
+            .tap_mtu(args.tap_mtu)
+            .tap_ipv4(args.tap_ipv4.clone());
     } else {
         builder = builder.no_tap();
     }

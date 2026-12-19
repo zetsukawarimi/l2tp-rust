@@ -21,10 +21,15 @@ pub struct TunConfig {
     pub mtu: usize,
     /// Bring the interface up (requires the `ip` command).
     pub up: bool,
+    /// IPv4 address to assign in CIDR notation (e.g. "10.0.0.1/24").
+    /// The address disappears automatically with the interface.
+    pub ipv4_addr: Option<String>,
     /// TAP mode (Ethernet) vs TUN mode (IP). TAP is required for
     /// Ethernet pseudowires.
     pub tap_mode: bool,
     /// Persist the interface after the owning process exits.
+    /// Keep this false so the interface is destroyed automatically
+    /// when the engine stops (fd close).
     pub persist: bool,
     /// Owner UID (TUNSETOWNER).
     pub owner: Option<u32>,
@@ -38,6 +43,7 @@ impl Default for TunConfig {
             name: None,
             mtu: 9000, // Jumbo frames for L2TPv3
             up: true,
+            ipv4_addr: None,
             tap_mode: true, // TAP mode for Ethernet PW
             persist: false,
             owner: None,
@@ -133,6 +139,11 @@ impl TunInterface {
             Self::set_mtu(&actual_name, config.mtu)?;
         }
 
+        // Assign IPv4 address (CIDR notation), e.g. "10.0.0.1/24".
+        if let Some(ip) = &config.ipv4_addr {
+            Self::set_ipv4(&actual_name, ip)?;
+        }
+
         // Persist if requested.
         if config.persist {
             let ret = unsafe { libc::ioctl(fd, TUNSETPERSIST, 1i32) };
@@ -170,6 +181,30 @@ impl TunInterface {
                 io::ErrorKind::Other,
                 format!(
                     "failed to bring interface up: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Assign an IPv4 address (CIDR notation) using the `ip` command.
+    /// The address is removed automatically when the (non-persistent)
+    /// interface is destroyed.
+    fn set_ipv4(name: &str, cidr: &str) -> io::Result<()> {
+        let output = std::process::Command::new("ip")
+            .args(["addr", "add", cidr, "dev", name])
+            .output()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+        if !output.status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!(
+                    "failed to assign {} to {}: {}",
+                    cidr,
+                    name,
                     String::from_utf8_lossy(&output.stderr)
                 ),
             ));

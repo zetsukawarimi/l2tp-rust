@@ -75,13 +75,16 @@ impl L2tpEngine {
         };
         let socket = Arc::new(UdpSocket::bind(socket_config)?);
 
-        // Create the TAP interface only when requested.
+        // Create the TAP interface only when requested. The interface is
+        // non-persistent: it is created now and destroyed automatically
+        // when the engine (and this object) is dropped.
         let tap = if config.tap_name.is_some() {
             let tun_config = TunConfig {
                 name: config.tap_name.clone(),
                 mtu: config.tap_mtu,
                 tap_mode: true,
                 up: true,
+                ipv4_addr: config.tap_ipv4.clone(),
                 persist: false,
                 owner: None,
                 group: None,
@@ -152,15 +155,28 @@ impl L2tpEngine {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!("starting L2TPv3 engine on {}", self.config.bind_addr);
         if let Some(tap) = &self.tap {
-            info!("TAP interface {} (MTU {})", tap.name(), tap.mtu());
+            match &self.config.tap_ipv4 {
+                Some(ip) => info!(
+                    "TAP interface {} (MTU {}, IPv4 {}) — destroyed on shutdown",
+                    tap.name(),
+                    tap.mtu(),
+                    ip
+                ),
+                None => info!(
+                    "TAP interface {} (MTU {}) — destroyed on shutdown",
+                    tap.name(),
+                    tap.mtu()
+                ),
+            }
         } else {
             info!("no TAP interface (frames surfaced as events only)");
         }
 
-        // TAP receive loop: a blocking reader thread forwards frames into
-        // the engine event channel. The Arc clone keeps the fd alive for
-        // the lifetime of the thread; when the engine drops the interface,
-        // the fd closes and the read errors out, ending the thread.
+        // TAP receive loop: a reader thread forwards frames into the engine
+        // event channel. It polls with a timeout so the stop flag is noticed
+        // promptly on shutdown; when the thread exits it drops its Arc, the
+        // fd closes, and the (non-persistent) TAP interface is destroyed
+        // automatically — together with its IPv4 address.
         if let Some(tap) = self.tap.clone() {
             let event_tx = self.event_tx.clone();
             let stop = self.tap_stop.clone();
@@ -168,7 +184,27 @@ impl L2tpEngine {
                 .name("l2tp-tap-rx".into())
                 .spawn(move || {
                     let mut buf = vec![0u8; tap.mtu().max(1518) + 64];
+                    let fd = tap.fd();
                     while !stop.load(Ordering::Relaxed) {
+                        // Wait for readability with a 100ms timeout so the
+                        // stop flag is checked regularly.
+                        let mut pfd = libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let pr = unsafe { libc::poll(&mut pfd, 1, 100) };
+                        if pr < 0 {
+                            // fd closed (engine shutdown) or fatal error.
+                            debug!(
+                                "TAP poll stopped: {}",
+                                std::io::Error::last_os_error()
+                            );
+                            break;
+                        }
+                        if pr == 0 {
+                            continue; // timeout — recheck the stop flag
+                        }
                         match tap.read(&mut buf) {
                             Ok(0) => continue,
                             Ok(n) => {
@@ -178,12 +214,12 @@ impl L2tpEngine {
                                 }
                             }
                             Err(e) => {
-                                // fd closed (engine shutdown) or fatal error.
                                 debug!("TAP read stopped: {}", e);
                                 break;
                             }
                         }
                     }
+                    debug!("TAP reader thread exited");
                 })?;
         }
 

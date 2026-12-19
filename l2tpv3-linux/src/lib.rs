@@ -144,6 +144,9 @@ pub struct EngineConfig {
     pub tap_name: Option<String>,
     /// TAP MTU.
     pub tap_mtu: usize,
+    /// IPv4 address assigned to the TAP interface (CIDR notation,
+    /// e.g. "10.0.0.1/24"). Removed automatically when the engine stops.
+    pub tap_ipv4: Option<String>,
     /// Automatically establish a session after initiating a control
     /// connection (the connecting side sends ICRQ).
     pub auto_session: bool,
@@ -166,6 +169,7 @@ impl Default for EngineConfig {
             default_cookie_len: 8,
             tap_name: None,
             tap_mtu: 9000,
+            tap_ipv4: None,
             auto_session: true,
         }
     }
@@ -285,6 +289,14 @@ impl EngineBuilder {
     /// Set the TAP MTU.
     pub fn tap_mtu(mut self, mtu: usize) -> Self {
         self.config.tap_mtu = mtu;
+        self
+    }
+
+    /// Assign an IPv4 address (CIDR notation, e.g. "10.0.0.1/24") to the
+    /// TAP interface. The address is removed automatically when the engine
+    /// stops (the non-persistent interface is destroyed).
+    pub fn tap_ipv4(mut self, cidr: String) -> Self {
+        self.config.tap_ipv4 = Some(cidr);
         self
     }
 
