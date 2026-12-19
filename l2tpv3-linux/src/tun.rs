@@ -12,6 +12,16 @@ use std::os::fd::{AsRawFd, RawFd};
 
 use tracing::warn;
 
+// ioctl constants from linux/if_tun.h
+const IFNAMSIZ: usize = 16;
+const TUNSETIFF: libc::c_ulong = 0x400454CA; // _IOW('T', 202, int)
+const TUNSETPERSIST: libc::c_ulong = 0x400454CB; // _IOW('T', 203, int)
+const TUNSETOWNER: libc::c_ulong = 0x400454CC; // _IOW('T', 204, int)
+const TUNSETGROUP: libc::c_ulong = 0x400454CD; // _IOW('T', 206, int)
+const IFF_TUN: i16 = 0x0001;
+const IFF_TAP: i16 = 0x0002;
+const IFF_NO_PI: i16 = 0x1000;
+
 /// TAP interface configuration.
 #[derive(Debug, Clone)]
 pub struct TunConfig {
@@ -73,17 +83,38 @@ impl TunInterface {
         Ok(Self { file, config, name })
     }
 
+    /// Check whether a network interface with the given name exists.
+    fn interface_exists(name: &str) -> bool {
+        std::process::Command::new("ip")
+            .args(["link", "show", name])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
     /// Create the underlying TUN/TAP device using ioctl.
     fn create_device(config: &TunConfig) -> io::Result<(File, String)> {
-        // Constants from linux/if_tun.h
-        const IFNAMSIZ: usize = 16;
-        const TUNSETIFF: libc::c_ulong = 0x400454CA; // _IOWR('t', 201, struct ifreq)
-        const TUNSETPERSIST: libc::c_ulong = 0x400454CB;
-        const TUNSETOWNER: libc::c_ulong = 0x400454CC;
-        const TUNSETGROUP: libc::c_ulong = 0x400454CD;
-        const IFF_TUN: i16 = 0x0001;
-        const IFF_TAP: i16 = 0x0002;
-        const IFF_NO_PI: i16 = 0x1000;
+        // Pre-check: refuse to start if the interface already exists.
+        // This happens when another instance is still running, or when a
+        // persistent interface was left behind by an earlier run. Catching
+        // it here produces an actionable error instead of a confusing
+        // failure deep in the setup (e.g. "Address already assigned").
+        let requested_name = config.name.as_deref().unwrap_or("");
+        let requested_name = &requested_name[..requested_name.len().min(IFNAMSIZ - 1)];
+        if !requested_name.is_empty() && Self::interface_exists(requested_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "interface '{}' already exists — a previous instance may still be \
+                     running, or a persistent interface was left behind by an earlier \
+                     run. Remove it with:  sudo ip link del {}   (or pick a different \
+                     --tap name)",
+                    requested_name, requested_name
+                ),
+            ));
+        }
 
         // Open /dev/net/tun. The File is kept alive for the lifetime of the
         // interface — dropping it closes the fd and destroys a non-persistent
@@ -105,9 +136,7 @@ impl TunInterface {
 
         // Build struct ifreq: ifr_name[16] + ifr_flags (short, native endian).
         let mut ifreq = [0u8; 40];
-        let name = config.name.as_deref().unwrap_or("");
-        let copy_len = name.len().min(IFNAMSIZ - 1);
-        ifreq[..copy_len].copy_from_slice(&name.as_bytes()[..copy_len]);
+        ifreq[..requested_name.len()].copy_from_slice(requested_name.as_bytes());
 
         // TAP mode, no packet-info header (raw Ethernet frames).
         let flags: i16 = if config.tap_mode { IFF_TAP } else { IFF_TUN } | IFF_NO_PI;
@@ -122,12 +151,43 @@ impl TunInterface {
             )
         };
         if ret < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EBUSY) && !requested_name.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "TUNSETIFF failed: interface '{}' is already in use — remove it \
+                         with:  sudo ip link del {}   (or pick a different --tap name)",
+                        requested_name, requested_name
+                    ),
+                ));
+            }
+            if err.raw_os_error() == Some(libc::EPERM) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "TUNSETIFF failed: {} — creating a TAP interface requires root \
+                         or CAP_NET_ADMIN (run with sudo)",
+                        err
+                    ),
+                ));
+            }
+            return Err(err);
         }
 
         let actual_name = String::from_utf8_lossy(&ifreq[..IFNAMSIZ])
             .trim_end_matches('\0')
             .to_string();
+
+        // Establish the desired persistence state explicitly. A fresh device
+        // is non-persistent by default, so this is normally a no-op; writing
+        // it unconditionally guarantees the interface will be destroyed when
+        // we close the fd — even if something else flipped the flag.
+        let persist_val = if config.persist { 1i32 } else { 0i32 };
+        let ret = unsafe { libc::ioctl(fd, TUNSETPERSIST, persist_val) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
 
         // Bring the interface up (requires the `ip` command / iproute2).
         if config.up {
@@ -142,14 +202,6 @@ impl TunInterface {
         // Assign IPv4 address (CIDR notation), e.g. "10.0.0.1/24".
         if let Some(ip) = &config.ipv4_addr {
             Self::set_ipv4(&actual_name, ip)?;
-        }
-
-        // Persist if requested.
-        if config.persist {
-            let ret = unsafe { libc::ioctl(fd, TUNSETPERSIST, 1i32) };
-            if ret < 0 {
-                return Err(io::Error::last_os_error());
-            }
         }
 
         // Owner / group.
@@ -280,6 +332,24 @@ impl TunInterface {
         } else {
             Ok(ret as usize)
         }
+    }
+}
+
+impl Drop for TunInterface {
+    fn drop(&mut self) {
+        // Defensively clear the persist flag before the fd closes: the
+        // kernel destroys the interface on the last close — but only when
+        // it is not persistent. The flag could have been flipped by an
+        // outside actor while we were running (observed in the field:
+        // orphaned persistent interfaces blocking subsequent runs);
+        // clearing it here upholds the "interface disappears on stop"
+        // contract no matter what.
+        if !self.config.persist {
+            let _ = unsafe { libc::ioctl(self.file.as_raw_fd(), TUNSETPERSIST, 0i32) };
+        }
+        // `self.file` is dropped next, closing the fd; the kernel then
+        // destroys the (non-persistent) interface together with its
+        // addresses.
     }
 }
 
