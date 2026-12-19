@@ -15,10 +15,8 @@ name = "l2tpv3-client"
 path = "src/client.rs"
 
 [dependencies]
-bytes = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 l2tpv3-linux = { path = "../l2tpv3-linux" }
-l2tpv3-pw-ethernet = { path = "../l2tpv3-pw-ethernet" }

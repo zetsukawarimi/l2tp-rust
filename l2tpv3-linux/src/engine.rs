@@ -1,60 +1,72 @@
-//! L2TPv3 Main Engine - Event Loop and Coordination
-//! 
-//! Coordinates control plane, data plane, TAP interface, and UDP sockets
+//! L2TPv3 main engine — event loop and coordination.
+//!
+//! Coordinates the control plane, data plane, TAP interface, and UDP
+//! sockets. All inbound activity (UDP datagrams, TAP frames, control
+//! messages, session events) flows through a single event channel that the
+//! main loop consumes and dispatches.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, RwLock};
-use tokio::time::{interval, timeout};
 use bytes::Bytes;
-use tracing::{debug, error, info, warn, instrument};
-use bytes::BytesMut;
+use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::time::interval;
+use tracing::{debug, error, info, warn};
 
-use l2tpv3_codec::{ControlMessage, DataMessage, DataHeader, DataSessionConfig, MessageType, ControlHeader};
+use l2tpv3_codec::{ControlMessage, DataMessage, MessageType};
 use l2tpv3_pw_ethernet::EthernetPwConfig;
-use rand::Rng;
+
+use crate::control::{spawn_maintenance, ControlConnection, ControlConnectionConfig};
+use crate::session::{DataSession, SessionManager};
 use crate::{
-    UdpSocket, UdpSocketConfig, TunInterface,
-    ControlConnection, ControlConnectionConfig, ConnectionState,
-    session::SessionManager, DataSession, SessionState,
-    EngineConfig, EngineEvent, EngineHandle, EngineBuilder,
-    ControlCommand, SessionCommand,
-    StdSocketAddr,
+    random_cookie, ControlCommand, EngineConfig, EngineEvent, EngineHandle, SessionCommand,
+    TunConfig, TunInterface, UdpSocket, UdpSocketConfig,
 };
 
-/// Main L2TPv3 Engine
+/// Maximum UDP datagram size we handle (jumbo frames + overhead).
+const MAX_DATAGRAM: usize = 65536;
+
+/// Main L2TPv3 engine.
 pub struct L2tpEngine {
     config: EngineConfig,
     socket: Arc<UdpSocket>,
     tap: Option<Arc<TunInterface>>,
-    
-    // Control connections (tunnel_id -> connection)
+    tap_stop: Arc<AtomicBool>,
+
+    // Control connections, keyed by local control connection ID.
     control_connections: RwLock<HashMap<u32, Arc<ControlConnection>>>,
-    
-    // Session managers per tunnel
+
+    // Session managers, keyed by tunnel (control connection) ID.
     session_managers: RwLock<HashMap<u32, Arc<SessionManager>>>,
-    
+
+    // Control connections this engine initiated (for auto session setup).
+    initiated: RwLock<Vec<u32>>,
+
     // Command channels
     control_cmd_tx: mpsc::UnboundedSender<ControlCommand>,
-    control_cmd_rx: mpsc::UnboundedReceiver<ControlCommand>,
+    control_cmd_rx: Option<mpsc::UnboundedReceiver<ControlCommand>>,
     session_cmd_tx: mpsc::UnboundedSender<SessionCommand>,
-    session_cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
-    
-    // Event channel - sender only, can be cloned for external use
+    session_cmd_rx: Option<mpsc::UnboundedReceiver<SessionCommand>>,
+
+    // Event channel (internal dispatch) + broadcast bus (observability).
     event_tx: mpsc::UnboundedSender<EngineEvent>,
-    
+    event_rx: Option<mpsc::UnboundedReceiver<EngineEvent>>,
+    event_bus: broadcast::Sender<EngineEvent>,
+
     // Shutdown
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    shutdown_rx: Option<oneshot::Receiver<()>>,
+    shutdown_tx: mpsc::UnboundedSender<()>,
+    shutdown_rx: Option<mpsc::UnboundedReceiver<()>>,
 }
 
 impl L2tpEngine {
-    /// Create new engine with config
-    pub async fn new(config: EngineConfig) -> Result<Self, Box<dyn std::error::Error>> {
-        // Create UDP socket
+    /// Create a new engine with the given config.
+    ///
+    /// Binds the UDP socket; creates the TAP interface when configured
+    /// (requires CAP_NET_ADMIN).
+    pub async fn new(config: EngineConfig) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let socket_config = UdpSocketConfig {
             bind_addr: config.bind_addr,
             recv_buffer: 4 * 1024 * 1024,
@@ -62,16 +74,14 @@ impl L2tpEngine {
             ..Default::default()
         };
         let socket = Arc::new(UdpSocket::bind(socket_config)?);
-        
-        // Create TAP interface if configured
-        let tap = if config.tap_name.is_some() || true { // Always create for Ethernet PW
-            let tun_config = crate::TunConfig {
+
+        // Create the TAP interface only when requested.
+        let tap = if config.tap_name.is_some() {
+            let tun_config = TunConfig {
                 name: config.tap_name.clone(),
                 mtu: config.tap_mtu,
                 tap_mode: true,
                 up: true,
-                ipv4_addr: None,
-                ipv6_addr: None,
                 persist: false,
                 owner: None,
                 group: None,
@@ -80,64 +90,115 @@ impl L2tpEngine {
         } else {
             None
         };
-        
+
         let (control_cmd_tx, control_cmd_rx) = mpsc::unbounded_channel();
         let (session_cmd_tx, session_cmd_rx) = mpsc::unbounded_channel();
-        let (event_tx, _event_rx) = mpsc::unbounded_channel::<EngineEvent>();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_bus, _) = broadcast::channel(256);
+        let (shutdown_tx, shutdown_rx) = mpsc::unbounded_channel();
+
         Ok(Self {
             config,
             socket,
             tap,
+            tap_stop: Arc::new(AtomicBool::new(false)),
             control_connections: RwLock::new(HashMap::new()),
             session_managers: RwLock::new(HashMap::new()),
+            initiated: RwLock::new(Vec::new()),
             control_cmd_tx,
-            control_cmd_rx,
+            control_cmd_rx: Some(control_cmd_rx),
             session_cmd_tx,
-            session_cmd_rx,
+            session_cmd_rx: Some(session_cmd_rx),
             event_tx,
-            shutdown_tx: Some(shutdown_tx),
+            event_rx: Some(event_rx),
+            event_bus,
+            shutdown_tx,
             shutdown_rx: Some(shutdown_rx),
         })
     }
 
-    /// Get engine handle for external control
-    pub fn handle(&self) -> EngineHandle {
-        EngineHandle::new(self.control_cmd_tx.clone(), self.session_cmd_tx.clone())
+    /// Get the local (bound) address.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
     }
 
-    /// Run engine main loop
-    #[instrument(skip(self))]
-    pub async fn run(mut self) -> Result<(), Box<dyn std::error::Error>> {
-        info!("Starting L2TPv3 engine on {}", self.config.bind_addr);
-        
-        // Clone tap Arc before moving into spawn - this keeps the fd alive
-        let tap = self.tap.clone();
-        
-        // Start TAP receive loop - spawn a task for each tap interface
-        if let Some(ref tap_inner) = self.tap.as_ref() {
-            let event_tx = self.event_tx.clone();
-            let tap_clone = (*tap_inner).clone();
-            tokio::task::spawn(Self::run_tap_loop(tap_clone, event_tx));
-            
-            // Keep the tap for storage
-            self.tap = tap;
-        } else {
-            // No tap interface
-            self.tap = None;
+    /// Get an engine handle for external control.
+    pub fn handle(&self) -> EngineHandle {
+        EngineHandle::new(
+            self.control_cmd_tx.clone(),
+            self.session_cmd_tx.clone(),
+            self.shutdown_tx.clone(),
+        )
+    }
+
+    /// Subscribe to engine events (for observability / testing).
+    /// Call before [`run`](Self::run).
+    pub fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
+        self.event_bus.subscribe()
+    }
+
+    /// Pseudowire defaults derived from the engine config.
+    fn pw_defaults(&self) -> EthernetPwConfig {
+        EthernetPwConfig {
+            mtu: self.config.session_mtu,
+            sequencing: self.config.default_sequencing,
+            ..Default::default()
         }
-        
-        // Start UDP receive loop
-        let socket_clone = self.socket.clone();
-        let event_tx_clone = self.event_tx.clone();
-        tokio::task::spawn(async move {
-            let mut buf = vec![0u8; 65536];
+    }
+
+    /// Run the engine main loop (consumes the engine).
+    pub async fn run(
+        mut self,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        info!("starting L2TPv3 engine on {}", self.config.bind_addr);
+        if let Some(tap) = &self.tap {
+            info!("TAP interface {} (MTU {})", tap.name(), tap.mtu());
+        } else {
+            info!("no TAP interface (frames surfaced as events only)");
+        }
+
+        // TAP receive loop: a blocking reader thread forwards frames into
+        // the engine event channel. The Arc clone keeps the fd alive for
+        // the lifetime of the thread; when the engine drops the interface,
+        // the fd closes and the read errors out, ending the thread.
+        if let Some(tap) = self.tap.clone() {
+            let event_tx = self.event_tx.clone();
+            let stop = self.tap_stop.clone();
+            std::thread::Builder::new()
+                .name("l2tp-tap-rx".into())
+                .spawn(move || {
+                    let mut buf = vec![0u8; tap.mtu().max(1518) + 64];
+                    while !stop.load(Ordering::Relaxed) {
+                        match tap.read(&mut buf) {
+                            Ok(0) => continue,
+                            Ok(n) => {
+                                let frame = Bytes::copy_from_slice(&buf[..n]);
+                                if event_tx.send(EngineEvent::TapRx { frame }).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                // fd closed (engine shutdown) or fatal error.
+                                debug!("TAP read stopped: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                })?;
+        }
+
+        // UDP receive loop.
+        let socket = self.socket.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; MAX_DATAGRAM];
             loop {
-                match socket_clone.recv_from(&mut buf).await {
+                match socket.recv_from(&mut buf).await {
                     Ok((len, addr)) => {
                         let data = Bytes::copy_from_slice(&buf[..len]);
-                        event_tx_clone.send(EngineEvent::UdpPacket { data, addr }).ok();
+                        if event_tx.send(EngineEvent::UdpPacket { data, addr }).is_err() {
+                            break;
+                        }
                     }
                     Err(e) => {
                         error!("UDP recv error: {}", e);
@@ -146,392 +207,474 @@ impl L2tpEngine {
                 }
             }
         });
-        
-        let mut shutdown = self.shutdown_rx.take().ok_or("Shutdown channel already taken")?;
-        
-        // Periodic tasks
+
+        // Take the receivers out of `self` so the select! loop can own them.
+        let mut control_cmd_rx = self.control_cmd_rx.take().ok_or("channels already taken")?;
+        let mut session_cmd_rx = self.session_cmd_rx.take().ok_or("channels already taken")?;
+        let mut event_rx = self.event_rx.take().ok_or("channels already taken")?;
+        let mut shutdown_rx = self.shutdown_rx.take().ok_or("channels already taken")?;
+
         let mut cleanup_interval = interval(Duration::from_secs(30));
-        
+
         loop {
             tokio::select! {
                 // Shutdown signal
-                _ = &mut shutdown => {
-                    info!("Shutdown signal received");
+                _ = shutdown_rx.recv() => {
+                    info!("shutdown signal received");
                     break;
                 }
-                
+
                 // Control plane commands
-                Some(cmd) = self.control_cmd_rx.recv() => {
-                    self.handle_control_command(cmd).await;
+                cmd = control_cmd_rx.recv() => {
+                    match cmd {
+                        Some(cmd) => self.handle_control_command(cmd).await,
+                        None => break, // all handles dropped
+                    }
                 }
-                
+
                 // Session commands
-                Some(cmd) = self.session_cmd_rx.recv() => {
-                    self.handle_session_command(cmd).await;
+                cmd = session_cmd_rx.recv() => {
+                    if let Some(cmd) = cmd {
+                        self.handle_session_command(cmd).await;
+                    }
                 }
-                
+
+                // Engine events (UDP packets, TAP frames, control/session events)
+                evt = event_rx.recv() => {
+                    match evt {
+                        Some(evt) => self.handle_engine_event(evt).await,
+                        None => break,
+                    }
+                }
+
                 // Periodic cleanup
                 _ = cleanup_interval.tick() => {
                     self.periodic_cleanup().await;
                 }
             }
         }
-        
+
         // Graceful shutdown
         self.shutdown_all().await;
         info!("L2TPv3 engine stopped");
         Ok(())
     }
 
-    /// Run TAP receive loop (separate task using spawn)
-    async fn run_tap_loop(tap: Arc<TunInterface>, event_tx: mpsc::UnboundedSender<EngineEvent>) {
-        let fd = tap.fd();
-        let mtu = tap.mtu();
-        let name = tap.name();
-        
-        info!("TAP interface ready: fd={}, mtu={}, name={}", fd, mtu, name);
-        
-        // Use a channel for sending from this thread to tokio
-        let (thread_tx, thread_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        
-        // Reading loop in this blocking thread - tap Arc keeps fd alive
-        let reader = std::thread::spawn(move || {
-            loop {
-                let mut buf = vec![0u8; mtu.max(1500)];
-                let result = unsafe {
-                    libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                };
-                
-                if result > 0 {
-                    buf.truncate(result as usize);
-                    if thread_tx.send(buf).is_err() {
-                        break;
-                    }
-                } else if result < 0 {
-                    let err = std::io::Error::last_os_error();
-                    eprintln!("TAP read error: {}", err);
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-        });
-        
-        info!("TAP reader thread spawned, fd={}", fd);
-        
-        // Keep tap alive until thread ends (it will be dropped when function returns)
-        let _ = reader;
-        let _ = event_tx;
-    }
-    
-    /// Handle engine event (from socket receive loop, TAP receive, control connection)
+    /// Dispatch an engine event (and mirror it to external subscribers).
     async fn handle_engine_event(&self, event: EngineEvent) {
+        // Mirror to external subscribers (ignore errors if none/lagging).
+        let _ = self.event_bus.send(event.clone());
+
         match event {
             EngineEvent::UdpPacket { data, addr } => {
                 self.handle_udp_packet(data, addr).await;
             }
-            EngineEvent::EthernetRx { session_id: _, frame } => {
+            EngineEvent::TapRx { frame } => {
                 self.handle_tap_frame(frame).await;
             }
-            EngineEvent::SessionEstablished { session_id, tunnel_id } => {
+            EngineEvent::EthernetRx { session_id: _, frame } => {
+                // Frame arrived from the tunnel -> write to TAP.
                 if let Some(tap) = &self.tap {
-                    if let Some(mgr) = self.get_session_manager(tunnel_id).await {
-                        if let Some(session) = mgr.get_session(session_id).await {
-                            // Write frame from session to TAP interface
-                            // Note: actual implementation needs async write to TAP
-                        }
+                    if let Err(e) = tap.write(&frame) {
+                        error!("TAP write error: {}", e);
+                    }
+                } else {
+                    debug!(len = frame.len(), "Ethernet frame received (no TAP attached)");
+                }
+            }
+            EngineEvent::ControlConnected { tunnel_id, peer_addr } => {
+                info!(tunnel_id, %peer_addr, "control connection established");
+                if self.config.auto_session && self.is_initiated(tunnel_id).await {
+                    if let Err(e) = self.initiate_session(tunnel_id, None).await {
+                        error!(tunnel_id, "auto session setup failed: {}", e);
                     }
                 }
             }
-            _ => {}
+            EngineEvent::ControlDisconnected { tunnel_id, reason } => {
+                warn!(tunnel_id, %reason, "control connection disconnected");
+                self.session_managers.write().await.remove(&tunnel_id);
+                self.control_connections.write().await.remove(&tunnel_id);
+                self.initiated.write().await.retain(|&id| id != tunnel_id);
+            }
+            EngineEvent::SessionEstablished { session_id, tunnel_id } => {
+                info!(session_id, tunnel_id, "session established");
+            }
+            EngineEvent::SessionClosed { session_id, tunnel_id, reason } => {
+                info!(session_id, tunnel_id, %reason, "session closed");
+            }
+            EngineEvent::Error { tunnel_id, session_id, error } => {
+                error!(?tunnel_id, ?session_id, %error, "engine error");
+            }
         }
     }
 
-    /// Handle incoming UDP packet
+    /// Route a received UDP datagram to the control or data plane
+    /// (RFC 3931 §3.2.1: T bit distinguishes control from data).
     async fn handle_udp_packet(&self, data: Bytes, addr: SocketAddr) {
-        // Try parse as control message first
-        if data.len() >= 8 {
-            if let Ok(mut header) = ControlHeader::decode(&mut data.clone()) {
-                let flags = header.flags;
-                // Check if control message (based on L2TP header format)
-                // For now, check message type from first AVP
-                let msg_type_byte = data.get(8);
-                if let Some(&type_byte) = msg_type_byte {
-                    if type_byte == 0x02 { // SCCRQ
-                        if let Ok(msg) = ControlMessage::decode(&mut data.clone()) {
-                            self.handle_control_message(addr, msg).await;
-                            return;
-                        }
-                    }
-                }
-            }
+        if data.len() < 8 {
+            debug!("dropping short datagram ({} bytes)", data.len());
+            return;
         }
-        
-        // Try parse as data message
-        // Need to find session to know cookie/sequence config
-        // For now, try to find by tunnel/session ID in header
-        if data.len() >= 12 {
-            let mut buf = data.clone();
-            match DataHeader::decode(&mut buf, 0) {
-                Ok(header) => {
-                    // Find session
-                    let session_id = header.session_id;
-                    let tunnel_id = header.tunnel_id;
-                    
-                    if let Some(session) = self.find_session_by_ids(tunnel_id, session_id).await {
-                        // Re-parse with correct cookie/sequence config
-                        let codec_cfg = session.codec_config();
-                        let cookie_len = codec_cfg.cookie_len as usize;
-                        let has_sequence = codec_cfg.sequencing;
-                        
-                        let mut buf2 = data;
-                        match DataMessage::decode(&mut buf2, cookie_len, has_sequence) {
-                            Ok(msg) => {
-                                if let Some(mgr) = self.get_session_manager(tunnel_id).await {
-                                    mgr.handle_data_message(msg).await;
-                                }
-                            }
-                            Err(e) => debug!("Failed to decode data message: {}", e),
-                        }
-                    } else {
-                        debug!("No session for tunnel={} session={}", tunnel_id, session_id);
+
+        let flags = u16::from_be_bytes([data[0], data[1]]);
+
+        if flags & 0x8000 != 0 {
+            // Control message.
+            let mut buf = data;
+            match ControlMessage::decode(&mut buf) {
+                Ok(msg) => self.handle_control_message(addr, msg).await,
+                Err(e) => debug!(%addr, "failed to decode control message: {}", e),
+            }
+        } else {
+            // Data message: session ID at offset 4 (RFC 3931 §4.1.2.1).
+            let session_id =
+                u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            let Some(session) = self.find_session(session_id).await else {
+                debug!(session_id, %addr, "no session for incoming data");
+                return;
+            };
+
+            let cookie_len = session.rx_cookie_len();
+            let mut buf = data;
+            match DataMessage::decode(&mut buf, cookie_len) {
+                Ok(msg) => {
+                    if let Err(e) = session.receive_message(msg).await {
+                        debug!(session_id, "data message rejected: {}", e);
                     }
                 }
-                Err(e) => debug!("Failed to decode data header: {}", e),
+                Err(e) => debug!(session_id, "failed to decode data message: {}", e),
             }
         }
     }
 
-    /// Handle control message
+    /// Handle a decoded control message.
     async fn handle_control_message(&self, addr: SocketAddr, msg: ControlMessage) {
-        let tunnel_id = msg.header.tunnel_id;
-        
-        // Find or create control connection
-        let conn = {
-            let conns = self.control_connections.read().await;
-            conns.get(&tunnel_id).cloned()
-        };
-        
-        if let Some(conn) = conn {
-            if let Err(e) = conn.handle_message(msg).await {
-                warn!("Control message handling error: {}", e);
+        let ccid = msg.header.tunnel_id;
+
+        if ccid != 0 {
+            let conn = {
+                let conns = self.control_connections.read().await;
+                conns.get(&ccid).cloned()
+            };
+            if let Some(conn) = conn {
+                if let Err(e) = conn.handle_message(msg).await {
+                    warn!(ccid, "control message handling error: {}", e);
+                }
+                return;
             }
-        } else if msg.message_type == MessageType::SCCRQ {
-            // Incoming connection request - create new control connection
-            info!("Incoming SCCRQ from {}, creating control connection", addr);
+        }
+
+        if msg.message_type == MessageType::SCCRQ {
+            info!(%addr, "incoming SCCRQ, creating control connection");
             self.accept_control_connection(addr, msg).await;
         } else {
-            debug!("Received control message for unknown tunnel {}", tunnel_id);
+            debug!(ccid, "control message for unknown control connection, dropping");
         }
     }
 
-    /// Accept incoming control connection
+    /// Accept an incoming control connection (SCCRQ).
     async fn accept_control_connection(&self, peer_addr: SocketAddr, sccrq: ControlMessage) {
-        let local_tunnel_id = self.allocate_tunnel_id().await;
-        
+        let local_ccid = self.allocate_ccid().await;
+
+        let (conn, manager) = self.create_connection(local_ccid, peer_addr).await;
+
+        // Register before accepting so replies can be correlated.
+        self.control_connections.write().await.insert(local_ccid, conn.clone());
+        self.session_managers.write().await.insert(local_ccid, manager);
+
+        if let Err(e) = conn.accept(&sccrq).await {
+            error!("failed to accept control connection: {}", e);
+            self.control_connections.write().await.remove(&local_ccid);
+            self.session_managers.write().await.remove(&local_ccid);
+            return;
+        }
+
+        spawn_maintenance(Arc::clone(&conn));
+    }
+
+    /// Initiate a control connection to a peer.
+    async fn connect_to_peer(&self, peer_addr: SocketAddr, tunnel_id: Option<u32>) {
+        let local_ccid = match tunnel_id {
+            Some(id) if id != 0 => id,
+            _ => self.allocate_ccid().await,
+        };
+
+        if self.control_connections.read().await.contains_key(&local_ccid) {
+            error!(local_ccid, "control connection {} already exists", local_ccid);
+            return;
+        }
+
+        let (conn, manager) = self.create_connection(local_ccid, peer_addr).await;
+
+        // Register before connecting so early replies can be correlated.
+        self.control_connections.write().await.insert(local_ccid, conn.clone());
+        self.session_managers.write().await.insert(local_ccid, manager);
+        self.initiated.write().await.push(local_ccid);
+
+        if let Err(e) = conn.connect().await {
+            error!(%peer_addr, "failed to connect: {}", e);
+            self.control_connections.write().await.remove(&local_ccid);
+            self.session_managers.write().await.remove(&local_ccid);
+            self.initiated.write().await.retain(|&id| id != local_ccid);
+            return;
+        }
+
+        spawn_maintenance(Arc::clone(&conn));
+    }
+
+    /// Create a control connection + session manager pair.
+    async fn create_connection(
+        &self,
+        local_ccid: u32,
+        peer_addr: SocketAddr,
+    ) -> (Arc<ControlConnection>, Arc<SessionManager>) {
+        let manager = Arc::new(SessionManager::new(
+            local_ccid,
+            self.socket.clone(),
+            peer_addr,
+            self.event_tx.clone(),
+            self.pw_defaults(),
+        ));
+
         let config = ControlConnectionConfig {
-            local_tunnel_id,
+            local_ccid,
             peer_addr,
             hostname: self.config.hostname.clone(),
+            router_id: self.config.hostname.clone(),
             receive_window: self.config.receive_window,
             hello_interval: self.config.hello_interval,
             control_timeout: self.config.control_timeout,
             tie_breaker: rand::random(),
+            cookie_len: self.config.default_cookie_len,
             ..Default::default()
         };
-        
+
         let conn = Arc::new(ControlConnection::new(
             config,
             self.socket.clone(),
+            Arc::clone(&manager),
             self.event_tx.clone(),
         ));
-        
-        // Accept the connection
-        if let Err(e) = conn.accept(&sccrq).await {
-            error!("Failed to accept control connection: {}", e);
-            return;
-        }
-        
-        // Create session manager for this tunnel
-        let mgr = Arc::new(SessionManager::new(
-            local_tunnel_id,
-            self.socket.clone(),
-            self.event_tx.clone(),
-        ));
-        
-        // Store
-        self.control_connections.write().await.insert(local_tunnel_id, conn);
-        self.session_managers.write().await.insert(local_tunnel_id, mgr);
+
+        (conn, manager)
     }
 
-    /// Handle TAP frame (outgoing to PW)
+    /// Create an outgoing session on a tunnel and request it via ICRQ.
+    async fn initiate_session(
+        &self,
+        tunnel_id: u32,
+        pw_config: Option<EthernetPwConfig>,
+    ) -> Result<(), String> {
+        let conn = self
+            .control_connections
+            .read()
+            .await
+            .get(&tunnel_id)
+            .cloned()
+            .ok_or_else(|| format!("no control connection for tunnel {}", tunnel_id))?;
+        let manager = self
+            .session_managers
+            .read()
+            .await
+            .get(&tunnel_id)
+            .cloned()
+            .ok_or_else(|| format!("no session manager for tunnel {}", tunnel_id))?;
+
+        let cookie = random_cookie(self.config.default_cookie_len);
+        let session = manager
+            .create_outgoing_session(
+                0, // remote session ID learned from ICRP
+                cookie,
+                self.config.default_sequencing, // rx sequencing (what we request)
+                self.config.default_sequencing, // tx sequencing (provisional; updated from ICRP)
+                pw_config,
+            )
+            .await;
+
+        conn.send_icrq(session.local_session_id(), cookie, self.config.default_sequencing)
+            .await
+            .map_err(|e| format!("ICRQ send failed: {}", e))?;
+
+        debug!(
+            session_id = session.local_session_id(),
+            tunnel_id, "ICRQ sent"
+        );
+        Ok(())
+    }
+
+    /// Handle a TAP frame (received from the local TAP interface).
+    ///
+    /// Note: proper deployments should use a MAC learning / forwarding
+    /// table to pick a single session; with a single PW per TAP (the common
+    /// case for this implementation) we forward to the first established
+    /// session found.
     async fn handle_tap_frame(&self, frame: Bytes) {
-        // Find appropriate session to send frame
-        // In a real implementation, this would use MAC learning / forwarding table
-        // For now, broadcast to all established sessions
         let managers = self.session_managers.read().await;
         for mgr in managers.values() {
             let sessions = mgr.list_sessions().await;
             for session in sessions {
                 if session.is_established().await {
                     if let Err(e) = session.send_frame(frame.clone()).await {
-                        debug!("Failed to send frame: {}", e);
+                        debug!("failed to send TAP frame: {}", e);
                     }
+                    return;
                 }
             }
         }
+        debug!("TAP frame dropped: no established session");
     }
 
-    /// Handle control plane command
+    /// Handle a control-plane command.
     async fn handle_control_command(&self, cmd: ControlCommand) {
         match cmd {
             ControlCommand::Connect { peer_addr, tunnel_id } => {
                 self.connect_to_peer(peer_addr, tunnel_id).await;
             }
             ControlCommand::Disconnect { tunnel_id } => {
-                if let Some(conn) = self.control_connections.write().await.remove(&tunnel_id) {
-                    conn.close("User requested disconnect".into()).await;
-                }
+                let conn = self.control_connections.write().await.remove(&tunnel_id);
                 self.session_managers.write().await.remove(&tunnel_id);
+                self.initiated.write().await.retain(|&id| id != tunnel_id);
+                if let Some(conn) = conn {
+                    conn.close("user requested disconnect".into()).await;
+                }
             }
             ControlCommand::SendMessage { tunnel_id, msg } => {
-                if let Some(conn) = self.control_connections.read().await.get(&tunnel_id) {
-                    let _ = conn.send_control_message(msg).await;
+                let conn = self.control_connections.read().await.get(&tunnel_id).cloned();
+                if let Some(conn) = conn {
+                    if let Err(e) = conn.send_control_message(msg).await {
+                        warn!(tunnel_id, "failed to send control message: {}", e);
+                    }
                 }
             }
         }
     }
 
-    /// Handle session command
+    /// Handle a session command.
     async fn handle_session_command(&self, cmd: SessionCommand) {
         match cmd {
-            SessionCommand::CreateSession { tunnel_id, local_session_id, remote_session_id, pw_config } => {
-                if let Some(mgr) = self.session_managers.read().await.get(&tunnel_id) {
-                    // For outgoing, we'd use create_outgoing_session
-                    // This is for manual session creation
-                    let session = mgr.create_incoming_session(local_session_id, remote_session_id, pw_config).await;
-                    session.establish().await;
+            SessionCommand::CreateSession { tunnel_id, pw_config } => {
+                if let Err(e) = self.initiate_session(tunnel_id, pw_config).await {
+                    error!(tunnel_id, "session creation failed: {}", e);
                 }
             }
             SessionCommand::CloseSession { session_id } => {
-                // Find session across all managers
-                let managers = self.session_managers.read().await;
-                for mgr in managers.values() {
-                    if let Some(session) = mgr.get_session(session_id).await {
-                        session.close("User requested close".into()).await;
-                        mgr.remove_session(session_id).await;
-                        break;
+                if let Some(session) = self.find_session(session_id).await {
+                    let local_sid = session.local_session_id();
+                    let remote_sid = session.remote_session_id();
+                    let tunnel_id = session.tunnel_id();
+
+                    // Notify the peer (CDN, result 3 = administrative).
+                    if let Some(conn) =
+                        self.control_connections.read().await.get(&tunnel_id).cloned()
+                    {
+                        let _ = conn.send_cdn(local_sid, remote_sid, 3).await;
+                    }
+
+                    session.close("user requested close".into()).await;
+                    if let Some(mgr) =
+                        self.session_managers.read().await.get(&tunnel_id).cloned()
+                    {
+                        mgr.remove_session(local_sid).await;
                     }
                 }
             }
             SessionCommand::SendFrame { session_id, frame } => {
-                let managers = self.session_managers.read().await;
-                for mgr in managers.values() {
-                    if let Some(session) = mgr.get_session(session_id).await {
-                        let _ = session.send_frame(frame).await;
-                        break;
+                if let Some(session) = self.find_session(session_id).await {
+                    if let Err(e) = session.send_frame(frame).await {
+                        debug!(session_id, "send_frame failed: {}", e);
                     }
+                } else {
+                    debug!(session_id, "send_frame: no such session");
                 }
             }
         }
     }
 
-    /// Initiate connection to peer
-    async fn connect_to_peer(&self, peer_addr: SocketAddr, tunnel_id: Option<u32>) {
-        let local_tunnel_id = tunnel_id.unwrap_or_else(|| rand::random::<u32>() | 0x80000000);
-        
-        let config = ControlConnectionConfig {
-            local_tunnel_id,
-            peer_addr,
-            hostname: self.config.hostname.clone(),
-            receive_window: self.config.receive_window,
-            hello_interval: self.config.hello_interval,
-            control_timeout: self.config.control_timeout,
-            tie_breaker: rand::random(),
-            ..Default::default()
-        };
-        
-        let conn = Arc::new(ControlConnection::new(
-            config,
-            self.socket.clone(),
-            self.event_tx.clone(),
-        ));
-        
-        // Initiate connection
-        if let Err(e) = conn.connect().await {
-            error!("Failed to connect to {}: {}", peer_addr, e);
-            return;
-        }
-        
-        // Create session manager
-        let mgr = Arc::new(SessionManager::new(
-            local_tunnel_id,
-            self.socket.clone(),
-            self.event_tx.clone(),
-        ));
-        
-        // Store
-        self.control_connections.write().await.insert(local_tunnel_id, conn);
-        self.session_managers.write().await.insert(local_tunnel_id, mgr);
+    /// Whether this engine initiated the given control connection.
+    async fn is_initiated(&self, tunnel_id: u32) -> bool {
+        self.initiated.read().await.contains(&tunnel_id)
     }
 
-    /// Find session by tunnel and session ID
-    async fn find_session_by_ids(&self, tunnel_id: u32, session_id: u32) -> Option<Arc<DataSession>> {
+    /// Find a session by local session ID across all tunnels.
+    async fn find_session(&self, session_id: u32) -> Option<Arc<DataSession>> {
         let managers = self.session_managers.read().await;
-        managers.get(&tunnel_id)?.get_session(session_id).await
+        for mgr in managers.values() {
+            if let Some(session) = mgr.get_session(session_id).await {
+                return Some(session);
+            }
+        }
+        None
     }
 
-    /// Get session manager for tunnel
-    async fn get_session_manager(&self, tunnel_id: u32) -> Option<Arc<SessionManager>> {
-        self.session_managers.read().await.get(&tunnel_id).cloned()
-    }
-
-    /// Allocate new tunnel ID
-    async fn allocate_tunnel_id(&self) -> u32 {
+    /// Allocate a new local control connection ID.
+    async fn allocate_ccid(&self) -> u32 {
         let conns = self.control_connections.read().await;
-        let mut id = 0x10000000;
+        let mut id = 0x1000_0000u32 | (rand::random::<u32>() & 0x3FFF_FFFF);
         while conns.contains_key(&id) {
             id = id.wrapping_add(1);
         }
         id
     }
 
-    /// Periodic cleanup
+    /// Periodic cleanup: remove sessions in the Closed state.
     async fn periodic_cleanup(&self) {
-        // Clean up closed sessions
         let managers = self.session_managers.read().await;
         for mgr in managers.values() {
             let sessions = mgr.list_sessions().await;
             for session in sessions {
-                if !session.is_established().await {
+                if session.state().await == crate::session::SessionState::Closed {
                     mgr.remove_session(session.local_session_id()).await;
                 }
-            }
+        }
         }
     }
 
-    /// Shutdown all connections
+    /// Gracefully shut down all control connections.
     async fn shutdown_all(&self) {
-        let conns = self.control_connections.read().await;
-        for conn in conns.values() {
-            conn.close("Engine shutdown".into()).await;
+        self.tap_stop.store(true, Ordering::Relaxed);
+
+        let conns: Vec<Arc<ControlConnection>> =
+            self.control_connections.read().await.values().cloned().collect();
+        for conn in conns {
+            conn.close("engine shutdown".into()).await;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use crate::EngineBuilder;
 
     #[tokio::test]
     async fn test_engine_builder() {
-        use crate::EngineBuilder;
         let engine = EngineBuilder::new()
-            .bind_addr("127.0.0.1:1701".parse().unwrap())
+            .bind_addr("127.0.0.1:0".parse().unwrap())
             .hostname("test-host".into())
             .session_mtu(9000)
+            .no_tap()
             .build()
             .await;
-        
+
         assert!(engine.is_ok());
+        let engine = engine.unwrap();
+        let addr = engine.local_addr().unwrap();
+        assert_eq!(addr.ip().to_string(), "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn test_engine_builder_with_tap_requires_root() {
+        // TAP creation requires CAP_NET_ADMIN; the engine must surface the
+        // error rather than panic.
+        let engine = EngineBuilder::new()
+            .bind_addr("127.0.0.1:0".parse().unwrap())
+            .tap_name("l2tp-unit-test".into())
+            .build()
+            .await;
+
+        if unsafe { libc::geteuid() == 0 } {
+            assert!(engine.is_ok());
+        } else {
+            assert!(engine.is_err());
+        }
     }
 }

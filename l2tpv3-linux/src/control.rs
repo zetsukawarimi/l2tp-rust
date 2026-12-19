@@ -1,68 +1,80 @@
-//! L2TPv3 Control Plane Connection Management
-//! 
-//! Implements control connection state machine per RFC 3931
+//! L2TPv3 control connection management (RFC 3931 §3.3, §4.2, §6, §7).
+//!
+//! Implements the control connection state machine, reliable delivery
+//! (retransmission + piggybacked/explicit acknowledgment), keepalives,
+//! and session signaling (ICRQ/ICRP/ICCN, CDN).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{mpsc, oneshot, RwLock};
-use tokio::time::{interval, timeout};
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
+use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::time::interval;
 use tracing::{debug, error, info, warn, instrument};
 
-use l2tpv3_codec::{ControlMessage, MessageType, ControlHeader, AvpList, AvpType, AvpValue, CodecError, CodecResult};
-use rand::Rng;
-use crate::{UdpSocket, EngineEvent, EngineConfig, ControlCommand};
+use l2tpv3_codec::avp::AvpType;
+use l2tpv3_codec::control::{ControlMessage, MessageType};
+use l2tpv3_codec::error::{CodecError, CodecResult};
 
-/// Control connection states (RFC 3931 Section 5.1)
+use crate::session::SessionManager;
+use crate::{random_cookie, EngineEvent, UdpSocket};
+
+/// Circuit Status AVP value: Active + New (RFC 3931 §5.4.5, §10.7).
+const CIRCUIT_STATUS_ACTIVE_NEW: u16 = 0x0003;
+
+/// Control connection states (RFC 3931 §7.2, simplified).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
-    /// Idle, not connected
+    /// Not connected.
     Idle,
-    /// Sent SCCRQ, waiting for SCCRP
+    /// SCCRQ sent, waiting for SCCRP.
     WaitCtlReply,
-    /// Sent SCCRP, waiting for SCCCN
+    /// SCCRP sent, waiting for SCCCN.
     WaitCtlConnect,
-    /// Established
+    /// Established.
     Established,
-    /// Sent StopCCN, waiting for reply/timeout
+    /// StopCCN sent.
     Stopping,
-    /// Dead/closed
+    /// Dead/closed.
     Closed,
 }
 
-/// Control connection configuration
+/// Control connection configuration.
 #[derive(Debug, Clone)]
 pub struct ControlConnectionConfig {
-    /// Local tunnel ID
-    pub local_tunnel_id: u32,
-    /// Remote tunnel ID (0 = unknown)
-    pub remote_tunnel_id: u32,
-    /// Peer address
+    /// Local control connection ID.
+    pub local_ccid: u32,
+    /// Peer address.
     pub peer_addr: SocketAddr,
-    /// Receive window size
+    /// Receive window size to advertise.
     pub receive_window: u16,
-    /// Hello interval
+    /// Hello (keepalive) interval.
     pub hello_interval: Duration,
-    /// Control timeout (max time without hello)
+    /// Control timeout (no traffic from peer).
     pub control_timeout: Duration,
-    /// Max retransmissions
+    /// Maximum retransmissions before giving up.
     pub max_retx: u32,
-    /// Retransmission base interval
+    /// Base retransmission interval (exponential backoff).
     pub retx_base: Duration,
-    /// Local hostname
+    /// Local hostname.
     pub hostname: String,
-    /// Tie breaker value
+    /// Router ID.
+    pub router_id: String,
+    /// Tie breaker value.
     pub tie_breaker: u64,
+    /// Cookie length for sessions on this connection (0, 4, or 8).
+    pub cookie_len: usize,
+    /// Supported pseudowire types (capabilities list).
+    pub pw_types: Vec<u16>,
 }
 
 impl Default for ControlConnectionConfig {
     fn default() -> Self {
         Self {
-            local_tunnel_id: 0,
-            remote_tunnel_id: 0,
+            local_ccid: 0,
             peer_addr: "127.0.0.1:1701".parse().unwrap(),
             receive_window: 16,
             hello_interval: Duration::from_secs(60),
@@ -70,580 +82,764 @@ impl Default for ControlConnectionConfig {
             max_retx: 5,
             retx_base: Duration::from_secs(1),
             hostname: "l2tpv3".into(),
+            router_id: "l2tpv3".into(),
             tie_breaker: rand::random(),
+            cookie_len: 8,
+            pw_types: vec![l2tpv3_pw_ethernet::PW_TYPE_ETHERNET],
         }
     }
 }
 
-/// Pending control message awaiting response
+/// A sent control message awaiting acknowledgment.
 struct PendingMessage {
     msg: ControlMessage,
-    sent_at: Instant,
+    sent_at: u64,
     retx_count: u32,
-    response_tx: oneshot::Sender<ControlMessage>,
 }
 
-/// Control Connection
+/// In-flight session call (initiator side, between ICRQ and ICRP).
+#[derive(Debug, Clone, Copy)]
+struct PendingCall {
+    local_session_id: u32,
+}
+
+/// Current time in milliseconds since the UNIX epoch.
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Circular 16-bit sequence comparison: is `a` before `b`?
+/// True when `b - a` (mod 2^16) lies within the first half of the
+/// sequence space (RFC 3931 Appendix C convention).
+fn seq_lt(a: u16, b: u16) -> bool {
+    let diff = b.wrapping_sub(a);
+    diff != 0 && diff < 0x8000
+}
+
+/// Control connection.
 pub struct ControlConnection {
     config: ControlConnectionConfig,
     socket: Arc<UdpSocket>,
-    state: Arc<RwLock<ConnectionState>>,
-    
-    // Sequence numbers - using atomic for better concurrency
-    ns: std::sync::atomic::AtomicU16, // Next send
-    nr: std::sync::atomic::AtomicU16, // Next receive expected
-    
-    // Remote assigned tunnel ID
-    remote_tunnel_id: Arc<RwLock<u32>>,
-    
-    // Pending messages awaiting response
-    pending: Arc<RwLock<HashMap<u16, PendingMessage>>>,
-    
-    // Event sender
+    manager: Arc<SessionManager>,
+    state: RwLock<ConnectionState>,
+
+    // Sequence numbers (16-bit on the wire; stored as u32, masked on use).
+    ns: AtomicU32, // next send
+    nr: AtomicU32, // next receive expected
+    peer_ccid: AtomicU32,
+    last_rx: AtomicU64,
+    last_hello_sent: AtomicU64,
+
+    // Sent messages awaiting acknowledgment (ns -> pending).
+    pending: Mutex<HashMap<u16, PendingMessage>>,
+    // In-flight ICRQ (initiator side).
+    pending_call: Mutex<Option<PendingCall>>,
+
     event_tx: mpsc::UnboundedSender<EngineEvent>,
-    
-    // Shutdown signal
-    shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl ControlConnection {
-    /// Create new control connection
+    /// Create a new control connection.
     pub fn new(
         config: ControlConnectionConfig,
         socket: Arc<UdpSocket>,
+        manager: Arc<SessionManager>,
         event_tx: mpsc::UnboundedSender<EngineEvent>,
     ) -> Self {
         Self {
             config,
             socket,
-            state: Arc::new(RwLock::new(ConnectionState::Idle)),
-            ns: std::sync::atomic::AtomicU16::new(1),
-            nr: std::sync::atomic::AtomicU16::new(1),
-            remote_tunnel_id: Arc::new(RwLock::new(0)),
-            pending: Arc::new(RwLock::new(HashMap::new())),
+            manager,
+            state: RwLock::new(ConnectionState::Idle),
+            ns: AtomicU32::new(0), // RFC 3931 §3.2.1: Ns begins at zero
+            nr: AtomicU32::new(0),
+            peer_ccid: AtomicU32::new(0),
+            last_rx: AtomicU64::new(now_millis()),
+            last_hello_sent: AtomicU64::new(now_millis()),
+            pending: Mutex::new(HashMap::new()),
+            pending_call: Mutex::new(None),
             event_tx,
-            shutdown_tx: None,
         }
     }
 
-    /// Get current state
+    /// Get the current state.
     pub async fn state(&self) -> ConnectionState {
         *self.state.read().await
     }
 
-    /// Get local tunnel ID
-    pub fn local_tunnel_id(&self) -> u32 {
-        self.config.local_tunnel_id
+    /// Get the local control connection ID.
+    pub fn local_ccid(&self) -> u32 {
+        self.config.local_ccid
     }
 
-    /// Get remote tunnel ID
-    pub async fn remote_tunnel_id(&self) -> u32 {
-        *self.remote_tunnel_id.read().await
+    /// Get the peer control connection ID (learned during establishment).
+    pub fn peer_ccid(&self) -> u32 {
+        self.peer_ccid.load(Ordering::Relaxed)
     }
 
-    /// Get peer address
+    /// Get the peer address.
     pub fn peer_addr(&self) -> SocketAddr {
         self.config.peer_addr
     }
 
-    /// Get next send sequence number
     fn next_ns(&self) -> u16 {
-        self.ns.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        (self.ns.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16
     }
 
-    /// Get next receive sequence number
-    fn next_nr(&self) -> u16 {
-        self.nr.load(std::sync::atomic::Ordering::Relaxed)
+    fn current_nr(&self) -> u16 {
+        (self.nr.load(Ordering::Relaxed) & 0xFFFF) as u16
     }
 
-    /// Set next receive sequence number
-    fn set_nr(&self, val: u16) {
-        self.nr.store(val, std::sync::atomic::Ordering::Relaxed);
+    fn set_nr(&self, val: u32) {
+        self.nr.store(val, Ordering::Relaxed);
     }
 
-    /// Initiate connection (send SCCRQ)
+    /// Initiate a control connection (send SCCRQ).
     #[instrument(skip(self))]
     pub async fn connect(&self) -> CodecResult<()> {
-        let mut state = self.state.write().await;
-        if *state != ConnectionState::Idle {
-            return Err(CodecError::Parse("Not in Idle state".into()));
+        {
+            let mut state = self.state.write().await;
+            if *state != ConnectionState::Idle {
+                return Err(CodecError::Parse("not in Idle state".into()));
+            }
+            *state = ConnectionState::WaitCtlReply;
         }
-        *state = ConnectionState::WaitCtlReply;
-        drop(state);
 
-        let msg = self.build_sccrq().await;
+        let msg = ControlMessage::sccrq(
+            self.config.local_ccid,
+            &self.config.hostname,
+            &self.config.router_id,
+            self.config.tie_breaker,
+            self.config.receive_window,
+            &self.config.pw_types,
+        );
         self.send_control_message(msg).await?;
-        
-        // Start hello timer
-        self.start_hello_timer().await;
-        
+
         Ok(())
     }
 
-    /// Accept incoming connection (send SCCRP)
-    #[instrument(skip(self))]
+    /// Accept an incoming connection (send SCCRP).
+    #[instrument(skip(self, sccrq))]
     pub async fn accept(&self, sccrq: &ControlMessage) -> CodecResult<()> {
-        let mut state = self.state.write().await;
-        if *state != ConnectionState::Idle {
-            return Err(CodecError::Parse("Not in Idle state".into()));
+        {
+            let mut state = self.state.write().await;
+            if *state != ConnectionState::Idle {
+                return Err(CodecError::Parse("not in Idle state".into()));
+            }
+            *state = ConnectionState::WaitCtlConnect;
         }
-        *state = ConnectionState::WaitCtlConnect;
-        drop(state);
 
-        // Extract peer's tunnel ID
-        let peer_tunnel_id = sccrq.get_avp_u32(AvpType::AssignedTunnelId).unwrap_or(0);
-        *self.remote_tunnel_id.write().await = peer_tunnel_id;
+        // Learn the peer's control connection ID: messages carry the
+        // recipient's ID, so the peer's ID comes from its Assigned Control
+        // Connection ID AVP (RFC 3931 §3.2.1, §5.4.3).
+        if let Some(peer_ccid) = sccrq.get_avp_u32(AvpType::AssignedControlConnectionId) {
+            if peer_ccid != 0 {
+                self.peer_ccid.store(peer_ccid, Ordering::Relaxed);
+            }
+        }
+        self.set_nr(sccrq.header.ns.wrapping_add(1) as u32);
 
-        // Update NR from SCCRQ
-        self.set_nr(sccrq.header.ns.wrapping_add(1));
-
-        let msg = self.build_sccrp(sccrq).await;
+        let msg = ControlMessage::sccrp(
+            self.config.local_ccid,
+            &self.config.hostname,
+            &self.config.router_id,
+            self.config.receive_window,
+            &self.config.pw_types,
+        );
         self.send_control_message(msg).await?;
-        
-        self.start_hello_timer().await;
-        
+
         Ok(())
     }
 
-    /// Handle incoming control message
+    /// Send a control message: assigns Ns, fills in the peer's CCID and the
+    /// current Nr, and tracks the message for retransmission.
     #[instrument(skip(self, msg))]
-    pub async fn handle_message(&self, msg: ControlMessage) -> CodecResult<()> {
-        // Update NR from received message
-        self.set_nr(msg.header.ns.wrapping_add(1));
-
-        match msg.message_type {
-            MessageType::SCCRQ => self.handle_sccrq(msg).await,
-            MessageType::SCCRP => self.handle_sccrp(msg).await,
-            MessageType::SCCCN => self.handle_scccn(msg).await,
-            MessageType::StopCCN => self.handle_stopccn(msg).await,
-            MessageType::Hello => self.handle_hello(msg).await,
-            MessageType::ICRQ => self.handle_icrq(msg).await,
-            MessageType::ICRP => self.handle_icrp(msg).await,
-            MessageType::ICCN => self.handle_iccn(msg).await,
-            MessageType::CDN => self.handle_cdn(msg).await,
-            MessageType::WEN => self.handle_wen(msg).await,
-            MessageType::SLI => self.handle_sli(msg).await,
-        }
-    }
-
-    /// Send control message and optionally wait for response
     pub async fn send_control_message(&self, mut msg: ControlMessage) -> CodecResult<()> {
         let ns = self.next_ns();
-        
         msg.header.ns = ns;
-        msg.header.tunnel_id = self.config.local_tunnel_id;
-        
-        let remote_id = *self.remote_tunnel_id.read().await;
-        if remote_id != 0 {
-            msg.header.tunnel_id = remote_id; // Use remote's assigned ID
-        }
-        
-        let mut buf = BytesMut::new();
-        msg.encode(&mut buf);
-        
-        self.socket.send_to(&buf, self.config.peer_addr).await
-            .map_err(|e| CodecError::Io(e))?;
-        
-        debug!("Sent {} ns={} to {}", msg.message_type.name(), ns, self.config.peer_addr);
+        msg.header.nr = self.current_nr();
+        msg.header.tunnel_id = self.peer_ccid.load(Ordering::Relaxed);
+
+        self.raw_send(&msg).await?;
+
+        let mut pending = self.pending.lock().await;
+        pending.insert(
+            ns,
+            PendingMessage {
+                msg,
+                sent_at: now_millis(),
+                retx_count: 0,
+            },
+        );
+
         Ok(())
     }
 
-    /// Send message and wait for specific response type
-    pub async fn send_and_wait(
-        &self, 
-        msg: ControlMessage, 
-        expected_type: MessageType,
-        timeout_dur: Duration
-    ) -> CodecResult<ControlMessage> {
-        let (tx, rx) = oneshot::channel();
-        let ns = msg.header.ns;
-        
-        {
-            let mut pending = self.pending.write().await;
-            pending.insert(ns, PendingMessage {
-                msg: msg.clone(),
-                sent_at: Instant::now(),
-                retx_count: 0,
-                response_tx: tx,
-            });
-        }
-        
-        self.send_control_message(msg).await?;
-        
-        match timeout(timeout_dur, rx).await {
-            Ok(Ok(response)) => {
-                if response.message_type == expected_type {
-                    Ok(response)
-                } else {
-                    Err(CodecError::Parse(format!(
-                        "Expected {}, got {}",
-                        expected_type.name(),
-                        response.message_type.name()
-                    )))
-                }
-            }
-            Ok(Err(_)) => Err(CodecError::Parse("Response channel closed".into())),
-            Err(_) => Err(CodecError::Parse("Timeout waiting for response".into())),
-        }
+    /// Encode and send a message without changing its header fields
+    /// (used for retransmissions and the initial SCCRQ).
+    async fn raw_send(&self, msg: &ControlMessage) -> CodecResult<()> {
+        let mut buf = BytesMut::with_capacity(msg.wire_len());
+        msg.encode(&mut buf);
+
+        self.socket
+            .send_to(&buf, self.config.peer_addr)
+            .await
+            .map_err(CodecError::Io)?;
+
+        debug!(
+            msg_type = msg.message_type.name(),
+            ns = msg.header.ns,
+            nr = msg.header.nr,
+            "sent control message"
+        );
+        Ok(())
     }
 
-    /// Build SCCRQ
-    async fn build_sccrq(&self) -> ControlMessage {
-        let ns = self.next_ns();
-        let nr = self.next_nr();
-        ControlMessage::sccrq(
-            self.config.local_tunnel_id,
-            ns,
-            nr,
-            &self.config.hostname,
-            self.config.tie_breaker,
-        )
+    /// Remove sent messages acknowledged by the peer's Nr.
+    async fn ack_pending(&self, ack_nr: u16) {
+        let mut pending = self.pending.lock().await;
+        pending.retain(|&ns, _| !seq_lt(ns, ack_nr));
     }
 
-    /// Build SCCRP
-    async fn build_sccrp(&self, _sccrq: &ControlMessage) -> ControlMessage {
-        let ns = self.next_ns();
-        let nr = self.next_nr();
-        ControlMessage::sccrp(
-            self.config.local_tunnel_id,
-            ns,
-            nr,
-            &self.config.hostname,
-            self.config.local_tunnel_id,
-        )
-    }
+    /// Handle an incoming control message: sequence processing per
+    /// RFC 3931 §4.2 (plus Appendix B), then dispatch.
+    #[instrument(skip(self, msg))]
+    pub async fn handle_message(&self, msg: ControlMessage) -> CodecResult<()> {
+        self.last_rx.store(now_millis(), Ordering::Relaxed);
 
-    /// Handle SCCRQ (incoming connection request)
-    async fn handle_sccrq(&self, msg: ControlMessage) -> CodecResult<()> {
-        info!("Received SCCRQ from {}", self.config.peer_addr);
-        
-        // Check if we're in a state to accept
-        if *self.state.read().await != ConnectionState::Idle {
-            // Send StopCCN with "Already connected"
-            let stop = ControlMessage::stopccn(
-                self.config.local_tunnel_id,
-                self.next_ns(),
-                self.next_nr(),
-                4, // Already connected
-                None,
-                None,
+        // RFC 3931 §5.2: unrecognized mandatory AVP -> tear down.
+        if msg.has_unrecognized_mandatory() {
+            let is_session_msg = matches!(
+                msg.message_type,
+                MessageType::ICRQ
+                    | MessageType::ICRP
+                    | MessageType::ICCN
+                    | MessageType::OCRQ
+                    | MessageType::OCRP
+                    | MessageType::OCCN
+                    | MessageType::CDN
+                    | MessageType::WEN
+                    | MessageType::SLI
             );
-            self.send_control_message(stop).await?;
+            if is_session_msg {
+                let sid = msg.get_avp_u32(AvpType::LocalSessionId).unwrap_or(0);
+                let cdn = ControlMessage::cdn(sid, 0, 2, Some(8), Some("unrecognized mandatory AVP"));
+                let _ = self.send_control_message(cdn).await;
+            } else {
+                let stop = ControlMessage::stopccn(
+                    2,
+                    Some(8),
+                    Some("unrecognized mandatory AVP"),
+                    Some(self.config.local_ccid),
+                );
+                let _ = self.send_control_message(stop).await;
+                self.close_internal("unrecognized mandatory AVP", false).await;
+            }
             return Ok(());
         }
-        
-        // Accept connection
-        self.accept(&msg).await
-    }
 
-    /// Handle SCCRP (reply to our SCCRQ)
-    async fn handle_sccrp(&self, msg: ControlMessage) -> CodecResult<()> {
-        info!("Received SCCRP from {}", self.config.peer_addr);
-        
-        // Extract assigned tunnel ID
-        if let Some(assigned_id) = msg.get_avp_u32(AvpType::AssignedTunnelId) {
-            *self.remote_tunnel_id.write().await = assigned_id;
+        // The peer's Nr acknowledges our sent messages (RFC 3931 §4.2).
+        self.ack_pending(msg.header.nr).await;
+
+        let ns = msg.header.ns;
+        let nr = self.current_nr();
+
+        if seq_lt(ns, nr) {
+            // Duplicate / retransmission of an already-processed message:
+            // discard and acknowledge (RFC 3931 Appendix B.2).
+            debug!(ns, "discarding duplicate control message, sending ACK");
+            let _ = self
+                .send_control_message(ControlMessage::ack())
+                .await;
+            return Ok(());
         }
-        
-        // Update NR from SCCRQ
-        self.set_nr(msg.header.nr.wrapping_add(1));
-        
-        // Send SCCCN
-        let scccn = ControlMessage::scccn(
-            self.config.local_tunnel_id,
-            self.next_ns(),
-            self.next_nr(),
-        );
-        
-        self.send_control_message(scccn).await?;
-        
-        // Transition to established
-        *self.state.write().await = ConnectionState::Established;
-        
-        // Notify event
-        let _ = self.event_tx.send(EngineEvent::ControlConnected {
-            tunnel_id: self.config.local_tunnel_id,
-            peer_addr: self.config.peer_addr,
-        });
-        
+        if ns != nr {
+            // Out-of-order gap: discard; the peer will retransmit.
+            debug!(ns, expected = nr, "discarding out-of-order control message");
+            return Ok(());
+        }
+
+        // In-order: advance Nr and dispatch.
+        self.set_nr(nr.wrapping_add(1) as u32);
+        self.ack_pending(ns.wrapping_add(1)).await;
+
+        let msg_type = msg.message_type;
+        let mut replied = false;
+        match msg_type {
+            MessageType::SCCRQ => {
+                replied = true;
+                self.handle_sccrq().await?;
+            }
+            MessageType::SCCRP => {
+                replied = true;
+                self.handle_sccrp(msg).await?;
+            }
+            MessageType::SCCCN => {
+                self.handle_scccn().await?;
+            }
+            MessageType::StopCCN => {
+                replied = true;
+                self.handle_stopccn(msg).await?;
+            }
+            MessageType::Hello => {
+                self.handle_hello(msg).await?;
+            }
+            MessageType::ACK => {
+                // Ack-only; nothing to do (Nr already advanced).
+            }
+            MessageType::ICRQ => {
+                replied = true;
+                self.handle_icrq(msg).await?;
+            }
+            MessageType::ICRP => {
+                replied = true;
+                self.handle_icrp(msg).await?;
+            }
+            MessageType::ICCN => {
+                self.handle_iccn(msg).await?;
+            }
+            MessageType::CDN => {
+                self.handle_cdn(msg).await?;
+            }
+            MessageType::WEN => {
+                self.handle_wen(msg).await?;
+            }
+            MessageType::SLI => {
+                self.handle_sli(msg).await?;
+            }
+            MessageType::OCRQ | MessageType::OCRP | MessageType::OCCN => {
+                debug!(
+                    msg_type = msg.message_type.name(),
+                    "outgoing-call messages are not supported"
+                );
+            }
+        }
+
+        // If the message produced no reply, acknowledge it explicitly
+        // (RFC 3931 §6.15, Appendix B.1).
+        if !replied && msg_type != MessageType::ACK {
+            let _ = self
+                .send_control_message(ControlMessage::ack())
+                .await;
+        }
+
         Ok(())
     }
 
-    /// Handle SCCCN (connection confirmed)
-    async fn handle_scccn(&self, msg: ControlMessage) -> CodecResult<()> {
-        info!("Received SCCCN from {}", self.config.peer_addr);
-        
-        // Update NR from SCCCN
-        self.set_nr(msg.header.nr.wrapping_add(1));
-        
+    /// Handle SCCRQ on an already-established connection (reject).
+    async fn handle_sccrq(&self) -> CodecResult<()> {
+        warn!("SCCRQ received on an existing control connection");
+        let stop = ControlMessage::stopccn(3, None, None, Some(self.config.local_ccid));
+        self.send_control_message(stop).await
+    }
+
+    /// Handle SCCRP (our SCCRQ was accepted).
+    async fn handle_sccrp(&self, msg: ControlMessage) -> CodecResult<()> {
+        info!("received SCCRP from {}", self.config.peer_addr);
+
+        if let Some(assigned) = msg.get_avp_u32(AvpType::AssignedControlConnectionId) {
+            if assigned != 0 {
+                self.peer_ccid.store(assigned, Ordering::Relaxed);
+            }
+        }
+
+        // Complete the three-way handshake: SCCCN.
+        let scccn = ControlMessage::scccn();
+        self.send_control_message(scccn).await?;
+
+        *self.state.write().await = ConnectionState::Established;
+        let _ = self.event_tx.send(EngineEvent::ControlConnected {
+            tunnel_id: self.config.local_ccid,
+            peer_addr: self.config.peer_addr,
+        });
+
+        Ok(())
+    }
+
+    /// Handle SCCCN (the peer confirmed our SCCRP).
+    async fn handle_scccn(&self) -> CodecResult<()> {
+        info!("received SCCCN from {}", self.config.peer_addr);
+
         if *self.state.read().await == ConnectionState::WaitCtlConnect {
             *self.state.write().await = ConnectionState::Established;
-            
             let _ = self.event_tx.send(EngineEvent::ControlConnected {
-                tunnel_id: self.config.local_tunnel_id,
+                tunnel_id: self.config.local_ccid,
                 peer_addr: self.config.peer_addr,
             });
         }
-        
+
         Ok(())
     }
 
-    /// Handle StopCCN
+    /// Handle StopCCN.
     async fn handle_stopccn(&self, msg: ControlMessage) -> CodecResult<()> {
-        let result = msg.get_avp_u16(AvpType::ResultCode).unwrap_or(0);
-        let error = msg.get_avp_u16(AvpType::ErrorCode);
-        let cause = msg.get_avp_string(AvpType::CauseCode);
-        
-        warn!("Received StopCCN: result={}, error={:?}, cause={:?}", result, error, cause);
-        
-        self.close(format!("StopCCN received: result={}", result)).await
-    }
+        let (code, error_code, message) = msg.result_code().unwrap_or((0, None, None));
+        warn!(result = code, ?error_code, ?message, "received StopCCN");
 
-    /// Handle Hello (keepalive)
-    async fn handle_hello(&self, _msg: ControlMessage) -> CodecResult<()> {
-        debug!("Received Hello from {}", self.config.peer_addr);
-        // Update NR from Hello
-        self.set_nr(_msg.header.nr.wrapping_add(1));
+        self.close_internal(
+            &format!("StopCCN received: result={}", code),
+            false, // do not reply StopCCN; the Nr advance acks it
+        )
+        .await;
         Ok(())
     }
 
-    /// Handle ICRQ (incoming call request)
+    /// Handle Hello (keepalive).
+    async fn handle_hello(&self, _msg: ControlMessage) -> CodecResult<()> {
+        debug!("received Hello from {}", self.config.peer_addr);
+        Ok(())
+    }
+
+    /// Handle ICRQ: create an incoming session and reply with ICRP.
     async fn handle_icrq(&self, msg: ControlMessage) -> CodecResult<()> {
-        info!("Received ICRQ for session {}", msg.header.session_id);
-        
-        // Forward to session manager via event
-        let _ = self.event_tx.send(EngineEvent::EthernetRx {
-            session_id: msg.header.session_id,
-            frame: Bytes::new(), // Placeholder - session manager handles this
-        });
-        
-        // Update NR
-        self.set_nr(msg.header.nr.wrapping_add(1));
-        
-        // For now, auto-accept with ICRP
+        let peer_sid = msg
+            .get_avp_u32(AvpType::LocalSessionId)
+            .ok_or(CodecError::MissingRequiredAvp(AvpType::LocalSessionId.as_u16()))?;
+        let pw_type = msg.get_avp_u16(AvpType::PseudowireType).unwrap_or(0);
+        let peer_cookie = msg.assigned_cookie();
+        let seq_level = msg.get_avp_u16(AvpType::DataSequencing).unwrap_or(0);
+        let l2ss_type = msg.get_avp_u16(AvpType::L2SpecificSublayer).unwrap_or(0);
+
+        info!(session = peer_sid, pw_type, "received ICRQ");
+
+        if pw_type != l2tpv3_pw_ethernet::PW_TYPE_ETHERNET {
+            // Unsupported PW type -> CDN result 14 (RFC 3931 §5.4.2).
+            let cdn = ControlMessage::cdn(peer_sid, 0, 14, None, None);
+            return self.send_control_message(cdn).await;
+        }
+        if seq_level > 0 && l2ss_type != 1 {
+            // Sequencing requested without the Default L2-Specific Sublayer
+            // (RFC 3931 §5.4.4) -> reject.
+            let cdn = ControlMessage::cdn(
+                peer_sid,
+                0,
+                2,
+                Some(3),
+                Some("sequencing requested without L2SS"),
+            );
+            return self.send_control_message(cdn).await;
+        }
+
+        let sequencing = seq_level > 0;
+        let tx_cookie = random_cookie(self.config.cookie_len).unwrap_or((0, 0));
+        let tx_cookie = if self.config.cookie_len == 0 {
+            (0, 0)
+        } else {
+            tx_cookie
+        };
+
+        let session = self
+            .manager
+            .create_incoming_session(peer_sid, tx_cookie, peer_cookie, sequencing, None)
+            .await;
+        session.set_state(crate::session::SessionState::WaitConnect).await;
+
         let icrp = ControlMessage::icrp(
-            self.config.local_tunnel_id,
-            self.next_ns(),
-            self.next_nr(),
-            msg.header.session_id,
-            msg.header.session_id, // Use same session ID
-            0x0005, // Ethernet PW
+            session.local_session_id(),
+            peer_sid,
+            CIRCUIT_STATUS_ACTIVE_NEW,
+            Some(tx_cookie),
+            Some(1), // Default L2-Specific Sublayer
+            Some(if sequencing { 2 } else { 0 }),
         );
-        
         self.send_control_message(icrp).await
     }
 
-    /// Handle ICRP (incoming call reply)
+    /// Handle ICRP (our ICRQ was accepted): establish the session, send ICCN.
     async fn handle_icrp(&self, msg: ControlMessage) -> CodecResult<()> {
-        info!("Received ICRP for session {}", msg.header.session_id);
-        
-        // Check pending
-        let ns = msg.header.nr.wrapping_sub(1); // Our NS that this acknowledges
-        let mut pending = self.pending.write().await;
-        if let Some(p) = pending.remove(&ns) {
-            let _ = p.response_tx.send(msg);
-        }
-        
-        Ok(())
+        let peer_sid = msg.get_avp_u32(AvpType::LocalSessionId).unwrap_or(0);
+        let pending_sid = self.pending_call.lock().await.as_ref().map(|c| c.local_session_id);
+        let our_sid = msg
+            .get_avp_u32(AvpType::RemoteSessionId)
+            .or(pending_sid)
+            .unwrap_or(0);
+        let peer_cookie = msg.assigned_cookie();
+        let seq_level = msg.get_avp_u16(AvpType::DataSequencing).unwrap_or(0);
+
+        info!(session = our_sid, "received ICRP");
+
+        let session = self
+            .manager
+            .get_session(our_sid)
+            .await
+            .ok_or_else(|| {
+                CodecError::Parse(format!("no pending session for ICRP (sid {})", our_sid))
+            })?;
+
+        session.set_remote_session_id(peer_sid);
+        session.set_rx_params(peer_cookie, seq_level > 0);
+        session.establish().await;
+
+        *self.pending_call.lock().await = None;
+
+        let iccn = ControlMessage::iccn(
+            session.local_session_id(),
+            peer_sid,
+            Some(if seq_level > 0 { 2 } else { 0 }),
+        );
+        self.send_control_message(iccn).await
     }
 
-    /// Handle ICCN (incoming call connected)
+    /// Handle ICCN: the peer confirmed the session — establish it.
     async fn handle_iccn(&self, msg: ControlMessage) -> CodecResult<()> {
-        info!("Received ICCN for session {}", msg.header.session_id);
-        
-        let _ = self.event_tx.send(EngineEvent::SessionEstablished {
-            session_id: msg.header.session_id,
-            tunnel_id: self.config.local_tunnel_id,
-        });
-        
-        // Check pending
-        let ns = msg.header.nr.wrapping_sub(1);
-        let mut pending = self.pending.write().await;
-        if let Some(p) = pending.remove(&ns) {
-            let _ = p.response_tx.send(msg);
+        let peer_sid = msg.get_avp_u32(AvpType::LocalSessionId).unwrap_or(0);
+        let our_sid = msg.get_avp_u32(AvpType::RemoteSessionId).unwrap_or(0);
+        info!(session = our_sid, "received ICCN");
+
+        // The ICCN's RemoteSessionId is our local session ID.
+        let mut session = None;
+        if our_sid != 0 {
+            session = self.manager.get_session(our_sid).await;
         }
-        
+        if session.is_none() {
+            session = self.manager.get_session_by_remote(peer_sid).await;
+        }
+        if let Some(session) = session {
+            session.establish().await;
+        }
+
         Ok(())
     }
 
-    /// Handle CDN (call disconnect)
+    /// Handle CDN: the peer tore down a session.
     async fn handle_cdn(&self, msg: ControlMessage) -> CodecResult<()> {
-        let result = msg.get_avp_u16(AvpType::ResultCode).unwrap_or(0);
-        let cause = msg.get_avp_string(AvpType::CauseCode);
-        
-        info!("Received CDN for session {}: result={}, cause={:?}", 
-              msg.header.session_id, result, cause);
-        
-        let _ = self.event_tx.send(EngineEvent::SessionClosed {
-            session_id: msg.header.session_id,
-            tunnel_id: self.config.local_tunnel_id,
-            reason: format!("CDN: result={}", result),
-        });
-        
-        Ok(())
-    }
+        let peer_sid = msg.get_avp_u32(AvpType::LocalSessionId).unwrap_or(0);
+        let our_sid = msg.get_avp_u32(AvpType::RemoteSessionId).unwrap_or(0);
+        let (result, _, _) = msg.result_code().unwrap_or((0, None, None));
+        info!(session = our_sid, result, "received CDN");
 
-    /// Handle WEN (WAN error notify)
-    async fn handle_wen(&self, msg: ControlMessage) -> CodecResult<()> {
-        let error = msg.get_avp_u16(AvpType::ErrorCode).unwrap_or(0);
-        warn!("Received WEN for session {}: error={}", msg.header.session_id, error);
-        Ok(())
-    }
-
-    /// Handle SLI (set link info)
-    async fn handle_sli(&self, msg: ControlMessage) -> CodecResult<()> {
-        let rx = msg.get_avp_u32(AvpType::RxConnectSpeed).unwrap_or(0);
-        let tx = msg.get_avp_u32(AvpType::TxConnectSpeed).unwrap_or(0);
-        debug!("Received SLI for session {}: rx={}, tx={}", msg.header.session_id, rx, tx);
-        Ok(())
-    }
-
-    /// Start hello timer
-    async fn start_hello_timer(&self) {
-        let socket = self.socket.clone();
-        let config = self.config.clone();
-        let state = self.state.clone();
-        let ns = Arc::new(std::sync::atomic::AtomicU16::new(1));
-        let nr = Arc::new(std::sync::atomic::AtomicU16::new(1));
-        let event_tx = self.event_tx.clone();
-        let tunnel_id = self.config.local_tunnel_id;
-        let peer_addr = self.config.peer_addr;
-        let hello_interval = self.config.hello_interval;
-        let control_timeout = self.config.control_timeout;
-        
-        tokio::spawn(async move {
-            let mut hello_timer = interval(hello_interval);
-            let mut last_hello = Instant::now();
-            
-            loop {
-                hello_timer.tick().await;
-                
-                // Check if connection still alive
-                if *state.read().await != ConnectionState::Established {
-                    break;
-                }
-                
-                // Check timeout
-                if last_hello.elapsed() > control_timeout {
-                    warn!("Control connection timeout for tunnel {}", tunnel_id);
-                    let _ = event_tx.send(EngineEvent::ControlDisconnected {
-                        tunnel_id,
-                        reason: "Hello timeout".into(),
-                    });
-                    break;
-                }
-                
-                // Send Hello
-                let hello = ControlMessage::hello(
-                    config.local_tunnel_id,
-                    ns.load(std::sync::atomic::Ordering::Relaxed),
-                    nr.load(std::sync::atomic::Ordering::Relaxed),
-                );
-                
-                let mut buf = BytesMut::new();
-                hello.encode(&mut buf);
-                
-                if socket.send_to(&buf, peer_addr).await.is_ok() {
-                    debug!("Sent Hello for tunnel {}", tunnel_id);
-                    last_hello = Instant::now();
-                } else {
-                    error!("Failed to send Hello");
-                }
-            }
-        });
-    }
-
-    /// Close connection gracefully
-    pub async fn close(&self, reason: String) -> Result<(), CodecError> {
-        let mut state = self.state.write().await;
-        if *state == ConnectionState::Closed || *state == ConnectionState::Stopping {
-            return Ok(());
+        // The CDN's LocalSessionId is the sender's session ID
+        // (= our remote session ID for that session).
+        if let Some(session) = self.manager.get_session_by_remote(peer_sid).await {
+            let sid = session.local_session_id();
+            session.close(format!("CDN: result={}", result)).await;
+            self.manager.remove_session(sid).await;
         }
-        *state = ConnectionState::Stopping;
-        drop(state);
-        
-        // Send StopCCN
-        let stop = ControlMessage::stopccn(
-            self.config.local_tunnel_id,
-            self.next_ns(),
-            self.next_nr(),
-            1, // General request to close
-            None,
-            Some(reason.clone()),
-        );
-        
-        let _ = self.send_control_message(stop).await;
-        
-        // Wait a bit for response
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        
-        *self.state.write().await = ConnectionState::Closed;
-        
-        let _ = self.event_tx.send(EngineEvent::ControlDisconnected {
-            tunnel_id: self.config.local_tunnel_id,
-            reason,
-        });
-        
+
         Ok(())
     }
 
-    /// Initiate incoming call (send ICRQ)
-    pub async fn initiate_call(
-        &self,
-        session_id: u32,
-        call_serial: u32,
-        pw_type: u16,
-    ) -> CodecResult<ControlMessage> {
-        let msg = ControlMessage::icrq(
-            self.config.local_tunnel_id,
-            self.next_ns(),
-            self.next_nr(),
-            session_id,
-            call_serial,
-            pw_type,
-        );
-        
-        self.send_and_wait(msg, MessageType::ICRP, Duration::from_secs(10)).await
+    /// Handle WEN.
+    async fn handle_wen(&self, msg: ControlMessage) -> CodecResult<()> {
+        let sid = msg.get_avp_u32(AvpType::LocalSessionId).unwrap_or(0);
+        warn!(session = sid, "received WEN");
+        Ok(())
     }
 
-    /// Wait for incoming call (ICRQ) - returns session ID
-    pub async fn wait_for_call(&self, timeout_dur: Duration) -> CodecResult<u32> {
-        // This would be implemented with a channel for incoming ICRQ
-        // For now, placeholder
-        tokio::time::sleep(timeout_dur).await;
-        Err(CodecError::Parse("Not implemented".into()))
+    /// Handle SLI.
+    async fn handle_sli(&self, msg: ControlMessage) -> CodecResult<()> {
+        let sid = msg.get_avp_u32(AvpType::LocalSessionId).unwrap_or(0);
+        debug!(session = sid, "received SLI");
+        Ok(())
+    }
+
+    /// Initiate a session call: send ICRQ and track the pending call.
+    #[instrument(skip(self))]
+    pub async fn send_icrq(
+        &self,
+        local_session_id: u32,
+        cookie: Option<(u64, usize)>,
+        sequencing: bool,
+    ) -> CodecResult<()> {
+        let serial = self.manager.next_call_serial();
+        let msg = ControlMessage::icrq(
+            local_session_id,
+            0, // remote session ID unknown until ICRP
+            serial,
+            l2tpv3_pw_ethernet::PW_TYPE_ETHERNET,
+            &self.config.router_id,
+            CIRCUIT_STATUS_ACTIVE_NEW,
+            cookie,
+            Some(1), // Default L2-Specific Sublayer
+            Some(if sequencing { 2 } else { 0 }),
+        );
+
+        *self.pending_call.lock().await = Some(PendingCall { local_session_id });
+        self.send_control_message(msg).await
+    }
+
+    /// Notify the peer of a session teardown (CDN).
+    pub async fn send_cdn(
+        &self,
+        local_session_id: u32,
+        remote_session_id: u32,
+        result_code: u16,
+    ) -> CodecResult<()> {
+        let msg = ControlMessage::cdn(local_session_id, remote_session_id, result_code, None, None);
+        self.send_control_message(msg).await
+    }
+
+    /// Close the connection gracefully (public entry point).
+    pub async fn close(&self, reason: String) {
+        {
+            let state = *self.state.read().await;
+            if state == ConnectionState::Closed || state == ConnectionState::Stopping {
+                return;
+            }
+        }
+        self.close_internal(&reason, true).await;
+    }
+
+    /// Close the connection: send StopCCN (optional), clear sessions,
+    /// emit ControlDisconnected.
+    async fn close_internal(&self, reason: &str, send_stop: bool) {
+        {
+            let mut state = self.state.write().await;
+            if *state == ConnectionState::Closed {
+                return;
+            }
+            *state = ConnectionState::Stopping;
+        }
+
+        if send_stop {
+            // StopCCN (RFC 3931 §6.4): include the Assigned CCID — required
+            // when sent after SCCRQ/SCCRP, harmless otherwise.
+            let stop = ControlMessage::stopccn(
+                1, // general request to clear control connection
+                None,
+                None,
+                Some(self.config.local_ccid),
+            );
+            let _ = self.send_control_message(stop).await;
+
+            // Brief pause so the StopCCN can reach the peer.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        *self.state.write().await = ConnectionState::Closed;
+
+        // Sessions are implicitly cleared (RFC 3931 §6.4 — no CDN needed).
+        self.manager.close_all("control connection closed").await;
+
+        self.pending.lock().await.clear();
+
+        let _ = self.event_tx.send(EngineEvent::ControlDisconnected {
+            tunnel_id: self.config.local_ccid,
+            reason: reason.to_string(),
+        });
     }
 }
 
-/// Helper: Build AvpList for SCCRQ
-pub fn build_sccrq_avps(config: &ControlConnectionConfig) -> AvpList {
-    let mut avps = AvpList::new();
-    avps.push_mandatory(AvpType::MessageType, AvpValue::U16(MessageType::SCCRQ as u16));
-    avps.push_mandatory(AvpType::ProtocolVersion, AvpValue::U32(0x00030000));
-    avps.push_mandatory(AvpType::HostName, AvpValue::String(config.hostname.clone()));
-    avps.push_mandatory(AvpType::FramingCapabilities, AvpValue::U32(0x00000001));
-    avps.push_mandatory(AvpType::BearerCapabilities, AvpValue::U32(0x00000000));
-    avps.push_mandatory(AvpType::TieBreaker, AvpValue::U64(config.tie_breaker));
-    avps.push_mandatory(AvpType::ReceiveWindowSize, AvpValue::U16(config.receive_window));
-    avps.push_mandatory(AvpType::AssignedTunnelId, AvpValue::U32(config.local_tunnel_id));
-    avps
+/// Spawn the control connection maintenance task: retransmission of
+/// unacknowledged messages with exponential backoff, Hello keepalives, and
+/// peer timeout detection.
+///
+/// Called by the engine after `connect`/`accept` succeed.
+pub fn spawn_maintenance(conn: Arc<ControlConnection>) {
+    tokio::spawn(async move {
+        let mut ticker = interval(conn.config.retx_base.max(Duration::from_millis(250)));
+
+        loop {
+            ticker.tick().await;
+
+            let state = *conn.state.read().await;
+            if state == ConnectionState::Closed || state == ConnectionState::Stopping {
+                break;
+            }
+
+            let now = now_millis();
+
+            // 1) Retransmit unacknowledged messages (exponential backoff,
+            //    capped; RFC 3931 §4.2 recommends a full retransmission
+            //    cycle of at least 31 seconds).
+            let mut fatal = false;
+            {
+                let mut pending = conn.pending.lock().await;
+                let nr = conn.current_nr();
+                pending.retain(|&ns, _| !seq_lt(ns, nr)); // drop acknowledged
+
+                let mut resend: Vec<ControlMessage> = Vec::new();
+                for entry in pending.values_mut() {
+                    let backoff = conn.config.retx_base
+                        * 2u32.saturating_pow(entry.retx_count.min(5));
+                    if now.saturating_sub(entry.sent_at) >= backoff.as_millis() as u64 {
+                        if entry.retx_count >= conn.config.max_retx {
+                            fatal = true;
+                        } else {
+                            entry.retx_count += 1;
+                            entry.sent_at = now;
+                            let mut m = entry.msg.clone();
+                            m.header.nr = conn.current_nr(); // piggyback latest ack
+                            resend.push(m);
+                        }
+                    }
+                }
+                for m in &resend {
+                    if let Err(e) = conn.raw_send(m).await {
+                        debug!("retransmission failed: {}", e);
+                    }
+                }
+            }
+
+            if fatal {
+                error!("control connection retransmission limit reached");
+                let _ = conn.event_tx.send(EngineEvent::ControlDisconnected {
+                    tunnel_id: conn.config.local_ccid,
+                    reason: "retransmission timeout".into(),
+                });
+                conn.close_internal("retransmission timeout", true).await;
+                break;
+            }
+
+            // 2) Hello keepalive (only when established).
+            if state == ConnectionState::Established {
+                let hello_interval = conn.config.hello_interval.as_millis() as u64;
+                if now.saturating_sub(conn.last_hello_sent.load(Ordering::Relaxed))
+                    >= hello_interval
+                {
+                    let hello = ControlMessage::hello();
+                    if conn.send_control_message(hello).await.is_ok() {
+                        conn.last_hello_sent.store(now, Ordering::Relaxed);
+                    }
+                }
+
+                // 3) Peer timeout: no traffic from the peer for
+                //    control_timeout.
+                if now.saturating_sub(conn.last_rx.load(Ordering::Relaxed))
+                    > conn.config.control_timeout.as_millis() as u64
+                {
+                    warn!(
+                        "control connection timeout (tunnel {})",
+                        conn.config.local_ccid
+                    );
+                    let _ = conn.event_tx.send(EngineEvent::ControlDisconnected {
+                        tunnel_id: conn.config.local_ccid,
+                        reason: "hello timeout".into(),
+                    });
+                    conn.close_internal("hello timeout", true).await;
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, SocketAddrV4};
 
     #[test]
-    fn test_connection_state_transitions() {
+    fn test_seq_lt() {
+        assert!(seq_lt(0, 1));
+        assert!(seq_lt(0xFFFF, 0));
+        assert!(!seq_lt(1, 1));
+        assert!(!seq_lt(1, 0));
+        assert!(seq_lt(0x7FFF, 0x8000));
+    }
+
+    #[test]
+    fn test_connection_state_values() {
         assert_eq!(ConnectionState::Idle as u8, 0);
         assert_eq!(ConnectionState::Established as u8, 3);
     }
 
     #[test]
-    fn test_build_sccrq_avps() {
+    fn test_config_default() {
         let config = ControlConnectionConfig::default();
-        let avps = build_sccrq_avps(&config);
-        assert_eq!(avps.len(), 7);
+        assert_eq!(config.cookie_len, 8);
+        assert_eq!(config.pw_types, vec![l2tpv3_pw_ethernet::PW_TYPE_ETHERNET]);
     }
 }

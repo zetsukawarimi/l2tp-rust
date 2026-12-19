@@ -4,18 +4,9 @@ version = { workspace = true }
 edition = { workspace = true }
 license = { workspace = true }
 rust-version = { workspace = true }
-description = "L2TPv3 (RFC 3931) header codec - serialize/parse control and data headers"
+description = "L2TPv3 (RFC 3931) codec - control/data message headers, AVPs, and Default L2-Specific Sublayer"
 
 [dependencies]
 bytes = { workspace = true }
-byteorder = { workspace = true }
 bitflags = { workspace = true }
-crc = { workspace = true }
 thiserror = { workspace = true }
-serde = { workspace = true, optional = true }
-postcard = { workspace = true, optional = true }
-
-[features]
-default = ["std", "serde"]
-std = []
-serde = ["dep:serde", "dep:postcard"]

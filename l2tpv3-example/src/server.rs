@@ -1,114 +1,128 @@
-//! L2TPv3 Server Example
-//! 
-//! Runs as L2TPv3 LAC/LNS (server) accepting incoming connections
-//! and terminating Ethernet pseudowires on a TAP interface.
+//! L2TPv3 server example.
+//!
+//! Runs as an L2TPv3 LNS accepting incoming control connections and
+//! terminating Ethernet pseudowires on a TAP interface.
 
 use std::time::Duration;
 
 use clap::Parser;
 use tokio::signal;
-use tracing::{info, warn, error};
-use tracing_subscriber::{EnvFilter, fmt};
+use tracing::{error, info};
+use tracing_subscriber::{fmt, EnvFilter};
 
-use l2tpv3_linux::{EngineBuilder, EngineConfig};
+use l2tpv3_linux::EngineBuilder;
 
 #[derive(Parser, Debug)]
-#[command(name = "l2tpv3-server", version, about = "L2TPv3 Ethernet PW Server")]
+#[command(name = "l2tpv3-server", version, about = "L2TPv3 Ethernet PW server (LNS)")]
 struct Args {
-    /// Bind address for L2TP UDP
+    /// Bind address for L2TP UDP.
     #[arg(short, long, default_value = "0.0.0.0:1701")]
     bind: std::net::SocketAddr,
 
-    /// TAP interface name
+    /// TAP interface name.
     #[arg(short, long, default_value = "l2tp0")]
     tap: String,
 
-    /// TAP MTU
+    /// Run without a TAP interface (frames surfaced as log events only).
+    #[arg(long, default_value_t = false)]
+    no_tap: bool,
+
+    /// TAP MTU.
     #[arg(long, default_value = "9000")]
     tap_mtu: usize,
 
-    /// Session MTU
+    /// Session MTU.
     #[arg(long, default_value = "9000")]
     session_mtu: usize,
 
-    /// Hostname for control connection
+    /// Hostname for the control connection.
     #[arg(long, default_value = "l2tpv3-server")]
     hostname: String,
 
-    /// Hello interval (seconds)
+    /// Hello interval (seconds).
     #[arg(long, default_value = "60")]
     hello_interval: u64,
 
-    /// Control timeout (seconds)
+    /// Control timeout (seconds).
     #[arg(long, default_value = "180")]
     control_timeout: u64,
 
-    /// Enable sequencing
+    /// Enable data sequencing.
     #[arg(long, default_value = "true")]
     sequencing: bool,
 
-    /// Cookie length (0, 4, 8)
+    /// Cookie length (0, 4, 8).
     #[arg(long, default_value = "8")]
     cookie_len: usize,
 
-    /// Log level
+    /// Log level.
     #[arg(short, long, default_value = "info")]
     log_level: String,
-
-    /// Config file
-    #[arg(short, long)]
-    config: Option<String>,
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = Args::parse();
 
-    // Initialize logging
+    // Initialize logging.
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(&args.log_level));
     fmt().with_env_filter(filter).init();
 
-    info!("Starting L2TPv3 Server");
+    info!("Starting L2TPv3 server");
     info!("Bind: {}", args.bind);
-    info!("TAP: {} (MTU: {})", args.tap, args.tap_mtu);
+    if args.no_tap {
+        info!("TAP: disabled");
+    } else {
+        info!("TAP: {} (MTU: {})", args.tap, args.tap_mtu);
+    }
     info!("Session MTU: {}", args.session_mtu);
 
-    // Build engine
-    let mut engine = EngineBuilder::new()
+    // Build the engine.
+    let mut builder = EngineBuilder::new()
         .bind_addr(args.bind)
         .hostname(args.hostname.clone())
-        .tap_name(args.tap.clone())
-        .tap_mtu(args.tap_mtu)
         .session_mtu(args.session_mtu)
         .hello_interval(Duration::from_secs(args.hello_interval))
         .control_timeout(Duration::from_secs(args.control_timeout))
         .default_sequencing(args.sequencing)
         .default_cookie_len(args.cookie_len)
-        .build()
-        .await?;
+        // The server responds to incoming ICRQ; it never initiates sessions.
+        .auto_session(false);
+
+    if !args.no_tap {
+        builder = builder.tap_name(args.tap.clone()).tap_mtu(args.tap_mtu);
+    } else {
+        builder = builder.no_tap();
+    }
+
+    let engine = builder.build().await?;
+    info!("Bound to {}", engine.local_addr()?);
 
     let handle = engine.handle();
-    
-    // Spawn engine
-    let engine_task = {
-        let handle_clone = handle.clone();
-        tokio::spawn(async move {
-            let _ = handle_clone; // keep handle alive
-            if let Err(e) = engine.run().await {
-                error!("Engine error: {}", e);
-            }
-        })
-    };
 
-    // Wait for shutdown signal
+    // Spawn the engine.
+    let engine_task = tokio::spawn(async move {
+        if let Err(e) = engine.run().await {
+            error!("Engine error: {}", e);
+        }
+    });
+
+    // Wait for shutdown signal.
     match signal::ctrl_c().await {
         Ok(()) => info!("Shutdown signal received"),
         Err(e) => error!("Failed to listen for shutdown: {}", e),
     }
 
-    // Shutdown
-    engine_task.abort();
+    // Graceful shutdown; if the engine does not stop in time, the process
+    // exit cleans up the detached task.
+    let _ = handle.shutdown_tx.send(());
+    if tokio::time::timeout(Duration::from_secs(5), engine_task)
+        .await
+        .is_err()
+    {
+        error!("Engine shutdown timed out");
+    }
 
     info!("Server stopped");
     Ok(())

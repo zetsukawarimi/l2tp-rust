@@ -1,98 +1,162 @@
-//! L2TPv3 Linux Userspace Transport
-//! 
+//! L2TPv3 Linux userspace transport.
+//!
 //! Provides:
 //! - UDP socket management (IPv4/IPv6)
-//! - TUN/TAP interface for Ethernet PW
-//! - Control plane connection management
-//! - Data plane session management
-//! - Main event loop with tokio
+//! - TUN/TAP interface for Ethernet pseudowire termination
+//! - Control connection management (RFC 3931: reliable delivery, retransmission, keepalives)
+//! - Data session management (Ethernet PW, IANA PW type 0x0005)
+//! - Main event loop on tokio
 
 #![warn(missing_docs, rust_2018_idioms)]
 
+pub mod control;
+pub mod engine;
+pub mod session;
 pub mod socket;
 pub mod tun;
-pub mod control;
-pub mod session;
-pub mod engine;
 
-// Re-export core types from l2tpv3_codec for convenience
-pub use l2tpv3_codec::{ControlMessage, MessageType, DataMessage, DataHeader, DataSessionConfig as CodecDataSessionConfig, ControlHeader, AvpList, AvpType, AvpValue, CodecError, CodecResult};
-pub use l2tpv3_pw_ethernet::{EthernetPw, EthernetPwConfig, PwMode};
+// Re-export core codec types for convenience.
 pub use bytes::{Bytes, BytesMut};
-pub use tracing::instrument;
+pub use l2tpv3_codec::{
+    avp::{AvpList, AvpType, AvpValue},
+    control::{ControlHeader, ControlMessage, MessageType},
+    data::{DataHeader, DataMessage, DataSessionConfig},
+    error::{CodecError, CodecResult},
+};
+pub use l2tpv3_pw_ethernet::{EthernetPw, EthernetPwConfig, PwMode, VlanHandling};
+pub use std::net::SocketAddr as StdSocketAddr;
 pub use std::time::Duration;
 pub use tokio::sync::mpsc;
-pub use std::net::SocketAddr as StdSocketAddr;
 
-// Socket types
-pub use socket::{UdpSocket, UdpSocketConfig};
+// Socket types.
+pub use crate::socket::{UdpSocket, UdpSocketConfig};
 
-// TUN/TAP types - our own config and interface
-pub use crate::tun::TunConfig;
-pub use crate::tun::TunInterface;
+// TUN/TAP types.
+pub use crate::tun::{TunConfig, TunInterface};
 
-// Control connection types
-pub use control::{ControlConnection, ControlConnectionConfig, ConnectionState};
+// Control connection types.
+pub use crate::control::{ControlConnection, ControlConnectionConfig, ConnectionState};
 
-// Data session types
-pub use session::DataSession;
-pub use session::SessionManager;
-pub use session::SessionState;
+// Data session types.
+pub use crate::session::{DataSession, SessionManager, SessionState, SessionStats};
 
-// Engine types (defined here for proper ordering)
-pub use engine::L2tpEngine;
+// Engine types.
+pub use crate::engine::L2tpEngine;
 
-/// Engine events
-#[derive(Debug)]
-pub enum EngineEvent {
-    /// Control connection established
-    ControlConnected { tunnel_id: u32, peer_addr: StdSocketAddr },
-    /// Control connection closed
-    ControlDisconnected { tunnel_id: u32, reason: String },
-    /// Data session established
-    SessionEstablished { session_id: u32, tunnel_id: u32 },
-    /// Data session closed
-    SessionClosed { session_id: u32, tunnel_id: u32, reason: String },
-    /// Received Ethernet frame from PW (for TAP write)
-    EthernetRx { session_id: u32, frame: Bytes },
-    /// Received UDP packet (for internal routing)
-    UdpPacket { data: Bytes, addr: StdSocketAddr },
-    /// Error occurred
-    Error { tunnel_id: Option<u32>, session_id: Option<u32>, error: String },
+/// Generate a random cookie of the given length (4 or 8 bytes).
+/// Returns `None` for any other length (0 = cookies disabled).
+pub fn random_cookie(len: usize) -> Option<(u64, usize)> {
+    match len {
+        4 => Some((rand::random::<u32>() as u64, 4)),
+        8 => Some((rand::random(), 8)),
+        _ => None,
+    }
 }
 
-/// Configuration for L2TPv3 engine
+/// Engine events, emitted to the internal event loop and mirrored to
+/// external subscribers ([`L2tpEngine::subscribe_events`]).
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    /// Control connection established.
+    ControlConnected {
+        /// Local control connection (tunnel) ID.
+        tunnel_id: u32,
+        /// Peer address.
+        peer_addr: StdSocketAddr,
+    },
+    /// Control connection closed.
+    ControlDisconnected {
+        /// Local control connection (tunnel) ID.
+        tunnel_id: u32,
+        /// Why it closed.
+        reason: String,
+    },
+    /// Data session established.
+    SessionEstablished {
+        /// Local session ID.
+        session_id: u32,
+        /// Tunnel ID.
+        tunnel_id: u32,
+    },
+    /// Data session closed.
+    SessionClosed {
+        /// Local session ID.
+        session_id: u32,
+        /// Tunnel ID.
+        tunnel_id: u32,
+        /// Why it closed.
+        reason: String,
+    },
+    /// Ethernet frame received from the tunnel (to be written to the TAP
+    /// interface).
+    EthernetRx {
+        /// Session the frame arrived on.
+        session_id: u32,
+        /// The Ethernet frame.
+        frame: Bytes,
+    },
+    /// Ethernet frame received from the local TAP interface (to be
+    /// forwarded into the tunnel).
+    TapRx {
+        /// The Ethernet frame.
+        frame: Bytes,
+    },
+    /// UDP packet received (internal routing).
+    UdpPacket {
+        /// Raw datagram.
+        data: Bytes,
+        /// Source address.
+        addr: StdSocketAddr,
+    },
+    /// An error occurred.
+    Error {
+        /// Tunnel ID, if known.
+        tunnel_id: Option<u32>,
+        /// Session ID, if known.
+        session_id: Option<u32>,
+        /// Error description.
+        error: String,
+    },
+}
+
+/// Configuration for the L2TPv3 engine.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
-    /// Local bind address for UDP
+    /// Local bind address for UDP.
     pub bind_addr: StdSocketAddr,
-    /// Local hostname for control connection
+    /// Local hostname for the control connection.
     pub hostname: String,
-    /// Local tunnel ID (0 = auto-assign)
+    /// Local tunnel (control connection) ID; 0 = auto-assign.
     pub local_tunnel_id: u32,
-    /// Receive window size
+    /// Receive window size to advertise.
     pub receive_window: u16,
-    /// Hello interval
+    /// Hello (keepalive) interval.
     pub hello_interval: Duration,
-    /// Control connection timeout
+    /// Control connection timeout (no traffic from peer).
     pub control_timeout: Duration,
-    /// Default session MTU
+    /// Default session MTU (Ethernet PW payload).
     pub session_mtu: usize,
-    /// Enable sequencing by default
+    /// Whether to enable data sequencing by default.
     pub default_sequencing: bool,
-    /// Default cookie length (0, 4, 8)
+    /// Default cookie length (0, 4, or 8).
     pub default_cookie_len: usize,
-    /// TUN/TAP interface name (None = auto)
+    /// TUN/TAP interface name (None = no TAP interface).
     pub tap_name: Option<String>,
-    /// TAP MTU
+    /// TAP MTU.
     pub tap_mtu: usize,
+    /// Automatically establish a session after initiating a control
+    /// connection (the connecting side sends ICRQ).
+    pub auto_session: bool,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             bind_addr: "0.0.0.0:1701".parse().unwrap(),
-            hostname: hostname::get().unwrap_or_default().to_string_lossy().into_owned(),
+            hostname: hostname::get()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
             local_tunnel_id: 0,
             receive_window: 16,
             hello_interval: Duration::from_secs(60),
@@ -102,103 +166,174 @@ impl Default for EngineConfig {
             default_cookie_len: 8,
             tap_name: None,
             tap_mtu: 9000,
+            auto_session: true,
         }
     }
 }
 
-/// Handle to running engine
+/// Handle to a running engine (cheap to clone).
 #[derive(Debug, Clone)]
 pub struct EngineHandle {
-    /// Send control commands
+    /// Send control-plane commands.
     pub control_tx: mpsc::UnboundedSender<ControlCommand>,
-    /// Send session commands
+    /// Send session commands.
     pub session_tx: mpsc::UnboundedSender<SessionCommand>,
+    /// Signal the engine to shut down gracefully.
+    pub shutdown_tx: mpsc::UnboundedSender<()>,
 }
 
 impl EngineHandle {
-    /// Create a new handle
-    pub fn new(control_tx: mpsc::UnboundedSender<ControlCommand>, session_tx: mpsc::UnboundedSender<SessionCommand>) -> Self {
-        Self { control_tx, session_tx }
+    /// Create a new handle.
+    pub fn new(
+        control_tx: mpsc::UnboundedSender<ControlCommand>,
+        session_tx: mpsc::UnboundedSender<SessionCommand>,
+        shutdown_tx: mpsc::UnboundedSender<()>,
+    ) -> Self {
+        Self {
+            control_tx,
+            session_tx,
+            shutdown_tx,
+        }
     }
 }
 
-/// Commands for control plane
+/// Commands for the control plane.
 #[derive(Debug)]
 pub enum ControlCommand {
-    Connect { peer_addr: StdSocketAddr, tunnel_id: Option<u32> },
-    Disconnect { tunnel_id: u32 },
-    SendMessage { tunnel_id: u32, msg: ControlMessage },
+    /// Initiate a control connection to a peer.
+    Connect {
+        /// Peer address.
+        peer_addr: StdSocketAddr,
+        /// Local tunnel ID to use (None = auto-assign).
+        tunnel_id: Option<u32>,
+    },
+    /// Disconnect a control connection.
+    Disconnect {
+        /// Local tunnel ID.
+        tunnel_id: u32,
+    },
+    /// Send a raw control message on an established connection.
+    SendMessage {
+        /// Local tunnel ID.
+        tunnel_id: u32,
+        /// Message to send.
+        msg: ControlMessage,
+    },
 }
 
-/// Commands for data sessions
+/// Commands for data sessions.
 #[derive(Debug)]
 pub enum SessionCommand {
+    /// Create a new session on a tunnel and request it via ICRQ.
     CreateSession {
+        /// Tunnel ID.
         tunnel_id: u32,
-        local_session_id: u32,
-        remote_session_id: u32,
-        pw_config: EthernetPwConfig,
+        /// Pseudowire configuration override (None = engine defaults).
+        pw_config: Option<EthernetPwConfig>,
     },
-    CloseSession { session_id: u32 },
-    SendFrame { session_id: u32, frame: Bytes },
+    /// Close a session (sends CDN to the peer).
+    CloseSession {
+        /// Local session ID.
+        session_id: u32,
+    },
+    /// Send an Ethernet frame on a session.
+    SendFrame {
+        /// Local session ID.
+        session_id: u32,
+        /// The Ethernet frame.
+        frame: Bytes,
+    },
 }
 
-/// Engine builder for fluent configuration
+/// Engine builder for fluent configuration.
 pub struct EngineBuilder {
     config: EngineConfig,
 }
 
 impl EngineBuilder {
+    /// Create a new builder with default configuration.
     pub fn new() -> Self {
-        Self { config: EngineConfig::default() }
+        Self {
+            config: EngineConfig::default(),
+        }
     }
-    
+
+    /// Set the UDP bind address.
     pub fn bind_addr(mut self, addr: StdSocketAddr) -> Self {
         self.config.bind_addr = addr;
         self
     }
-    
+
+    /// Set the local hostname.
     pub fn hostname(mut self, hostname: String) -> Self {
         self.config.hostname = hostname;
         self
     }
-    
+
+    /// Set the TAP interface name (creates a TAP interface).
     pub fn tap_name(mut self, name: String) -> Self {
         self.config.tap_name = Some(name);
         self
     }
-    
+
+    /// Run without a TAP interface.
+    pub fn no_tap(mut self) -> Self {
+        self.config.tap_name = None;
+        self
+    }
+
+    /// Set the TAP MTU.
     pub fn tap_mtu(mut self, mtu: usize) -> Self {
         self.config.tap_mtu = mtu;
         self
     }
-    
+
+    /// Set the session (PW payload) MTU.
     pub fn session_mtu(mut self, mtu: usize) -> Self {
         self.config.session_mtu = mtu;
         self
     }
-    
+
+    /// Set the hello (keepalive) interval.
     pub fn hello_interval(mut self, interval: Duration) -> Self {
         self.config.hello_interval = interval;
         self
     }
-    
+
+    /// Set the control connection timeout.
     pub fn control_timeout(mut self, timeout: Duration) -> Self {
         self.config.control_timeout = timeout;
         self
     }
-    
+
+    /// Set the receive window size to advertise.
+    pub fn receive_window(mut self, window: u16) -> Self {
+        self.config.receive_window = window;
+        self
+    }
+
+    /// Enable or disable data sequencing by default.
     pub fn default_sequencing(mut self, enabled: bool) -> Self {
         self.config.default_sequencing = enabled;
         self
     }
-    
+
+    /// Set the default cookie length (0, 4, or 8).
     pub fn default_cookie_len(mut self, len: usize) -> Self {
         self.config.default_cookie_len = len;
         self
     }
-    
-    pub async fn build(self) -> Result<L2tpEngine, Box<dyn std::error::Error>> {
+
+    /// Automatically establish a session after initiating a control
+    /// connection.
+    pub fn auto_session(mut self, enabled: bool) -> Self {
+        self.config.auto_session = enabled;
+        self
+    }
+
+    /// Build the engine (binds the UDP socket; creates the TAP interface
+    /// when configured).
+    pub async fn build(self) -> Result<L2tpEngine, Box<dyn std::error::Error + Send + Sync>> {
         L2tpEngine::new(self.config).await
     }
 }

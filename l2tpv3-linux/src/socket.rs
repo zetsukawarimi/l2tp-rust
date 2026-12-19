@@ -1,36 +1,33 @@
-//! UDP Socket Management for L2TPv3
-//! 
-//! Handles IPv4/IPv6 UDP sockets with proper options for L2TPv3
+//! UDP socket management for L2TPv3.
+//!
+//! Handles IPv4/IPv6 UDP sockets with options appropriate for L2TPv3
+//! (jumbo-frame buffers, optional DSCP marking, dual-stack binding).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket as TokioUdpSocket;
-use bytes::Bytes;
-use tracing::{debug, error, info, warn};
 
-/// UDP Socket configuration
+/// UDP socket configuration.
 #[derive(Debug, Clone)]
 pub struct UdpSocketConfig {
-    /// Bind address
+    /// Bind address.
     pub bind_addr: SocketAddr,
-    /// Receive buffer size
+    /// Receive buffer size (0 = leave system default).
     pub recv_buffer: usize,
-    /// Send buffer size
+    /// Send buffer size (0 = leave system default).
     pub send_buffer: usize,
-    /// Enable DSCP marking (for QoS)
+    /// DSCP marking (0-63); applied as IP_TOS for IPv4.
     pub dscp: Option<u8>,
-    /// TTL/Hop limit
+    /// TTL / hop limit.
     pub ttl: Option<u32>,
-    /// Enable ECN
-    pub ecn: bool,
-    /// Reuse address
+    /// SO_REUSEADDR.
     pub reuse_addr: bool,
-    /// Reuse port (SO_REUSEPORT)
-    pub reuse_port: bool,
+    /// Bind an IPv6 socket with V6ONLY disabled (dual-stack: accepts
+    /// IPv4-mapped connections as well).
+    pub dual_stack: bool,
 }
 
 impl Default for UdpSocketConfig {
@@ -41,195 +38,125 @@ impl Default for UdpSocketConfig {
             send_buffer: 4 * 1024 * 1024,
             dscp: None,
             ttl: Some(64),
-            ecn: false,
             reuse_addr: true,
-            reuse_port: false,
+            dual_stack: false,
         }
     }
 }
 
-/// Async UDP socket wrapper for L2TPv3
+/// Async UDP socket wrapper for L2TPv3.
+#[derive(Clone)]
 pub struct UdpSocket {
-    /// The inner tokio UDP socket (Arc for cloning)
+    /// The inner tokio UDP socket (Arc for sharing).
     socket: Arc<TokioUdpSocket>,
-    /// Socket configuration
+    /// Socket configuration.
     config: UdpSocketConfig,
 }
 
 impl UdpSocket {
-    /// Create and bind new UDP socket
+    /// Create and bind a new UDP socket.
+    ///
+    /// The socket is registered with tokio in non-blocking mode.
     pub fn bind(config: UdpSocketConfig) -> std::io::Result<Self> {
+        // Dual-stack: bind an IPv6 socket (IPv4-mapped) with V6ONLY off.
+        let config = if config.dual_stack {
+            let mut c = config;
+            c.bind_addr = match c.bind_addr {
+                SocketAddr::V4(v4) => SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(v4.ip().to_ipv6_mapped()),
+                    v4.port(),
+                    0,
+                    0,
+                )),
+                v6 => v6,
+            };
+            c
+        } else {
+            config
+        };
+
         let std_socket = create_std_socket(&config)?;
+        if config.dual_stack {
+            std_socket.set_only_v6(false)?;
+        }
         std_socket.bind(&config.bind_addr.into())?;
         apply_socket_options(&std_socket, &config)?;
-        
+
+        // Tokio requires the fd to be in non-blocking mode before
+        // registration (tokio-rs/tokio#7172).
+        std_socket.set_nonblocking(true)?;
+
         let tokio_socket = TokioUdpSocket::from_std(std_socket.into())?;
         let socket = Arc::new(tokio_socket);
-        
-        Ok(Self {
-            socket,
-            config,
-        })
+
+        Ok(Self { socket, config })
     }
 
-    /// Get local address
+    /// Get the local address.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.socket.local_addr()
     }
 
-    /// Send data to address
+    /// Send data to an address.
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
         self.socket.send_to(buf, target).await
     }
-    
-    /// Receive data from socket (async)
+
+    /// Receive data and the source address.
     pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         self.socket.recv_from(buf).await
     }
-    
-    /// Get a clone of the socket for sending
+
+    /// Get a clone of the inner tokio socket.
     pub fn clone_socket(&self) -> Arc<TokioUdpSocket> {
         self.socket.clone()
     }
 
-    /// Get socket config
+    /// Get the socket configuration.
     pub fn config(&self) -> &UdpSocketConfig {
         &self.config
     }
-    
-    /// Get raw file descriptor for polling
+
+    /// Get the raw file descriptor (for polling / external integration).
     pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
         self.socket.as_raw_fd()
     }
-    
-    /// Set DSCP/TOS value
-    pub fn set_tos(&self, tos: u32) -> std::io::Result<()> {
-        self.socket.set_tos(tos)
-    }
 }
 
-impl Clone for UdpSocket {
-    fn clone(&self) -> Self {
-        Self {
-            socket: self.socket.clone(),
-            config: self.config.clone(),
-        }
-    }
-}
-
-/// Create standard socket with proper options
+/// Create a standard UDP socket for the bind address family.
 fn create_std_socket(config: &UdpSocketConfig) -> std::io::Result<Socket> {
     let domain = match config.bind_addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
     };
-    
     Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
 }
 
-/// Apply socket options
+/// Apply socket options.
 fn apply_socket_options(socket: &Socket, config: &UdpSocketConfig) -> std::io::Result<()> {
-    // Receive buffer
     if config.recv_buffer > 0 {
         socket.set_recv_buffer_size(config.recv_buffer)?;
     }
-    
-    // Send buffer
     if config.send_buffer > 0 {
         socket.set_send_buffer_size(config.send_buffer)?;
     }
-    
-    // Reuse address
     if config.reuse_addr {
         socket.set_reuse_address(true)?;
     }
-    
-    // TTL/Hop limit
     if let Some(ttl) = config.ttl {
         match config.bind_addr {
             SocketAddr::V4(_) => socket.set_ttl(ttl)?,
             SocketAddr::V6(_) => socket.set_unicast_hops_v6(ttl)?,
         }
     }
-    
-    // DSCP / TOS (IPv4 only for simplicity)
     if let Some(dscp) = config.dscp {
         let tos = ((dscp & 0x3F) << 2) as u32;
-        match config.bind_addr {
-            SocketAddr::V4(_) => {
-                // IP_TOS
-                socket.set_tos(tos)?;
-            }
-            SocketAddr::V6(_) => {
-                // IPV6_TCLASS - not directly supported by socket2, skip
-            }
+        if let SocketAddr::V4(_) = config.bind_addr {
+            // IP_TOS (IPv4 only for now).
+            socket.set_tos(tos)?;
         }
     }
-    
-    // ECN - skip for now
-    
     Ok(())
-}
-
-/// Create dual-stack socket (IPv6 with IPv4 mapped)
-pub fn create_dual_stack_socket(config: UdpSocketConfig) -> std::io::Result<UdpSocket> {
-    let mut config = config;
-    // Force IPv6
-    config.bind_addr = match config.bind_addr {
-        SocketAddr::V4(v4) => SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::from(v4.ip().to_ipv6_mapped()),
-            v4.port(),
-            0, 0
-        )),
-        SocketAddr::V6(v6) => SocketAddr::V6(v6),
-    };
-    
-    let std_socket = create_std_socket(&config)?;
-    
-    // Enable dual-stack (IPV6_V6ONLY = 0) - skip for now
-    // socket2 doesn't expose this directly
-    
-    std_socket.bind(&config.bind_addr.into())?;
-    apply_socket_options(&std_socket, &config)?;
-    
-    let tokio_socket = TokioUdpSocket::from_std(std_socket.into())?;
-    let socket = Arc::new(tokio_socket);
-    
-    Ok(UdpSocket {
-        socket,
-        config,
-    })
-}
-
-/// Raw socket for custom IP headers (if needed)
-pub struct RawSocket {
-    socket: Arc<TokioUdpSocket>,
-}
-
-impl RawSocket {
-    /// Create raw socket (requires CAP_NET_RAW)
-    pub fn new(bind_addr: SocketAddr) -> std::io::Result<Self> {
-        let domain = match bind_addr {
-            SocketAddr::V4(_) => Domain::IPV4,
-            SocketAddr::V6(_) => Domain::IPV6,
-        };
-        
-        // socket2 Type::RAW doesn't exist, use DGRAM with custom protocol
-        // For raw sockets, we'd need a different approach
-        // For now, just use a regular UDP socket
-        let std_socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        std_socket.bind(&bind_addr.into())?;
-        
-        let tokio_socket = TokioUdpSocket::from_std(std_socket.into())?;
-        
-        Ok(Self {
-            socket: Arc::new(tokio_socket),
-        })
-    }
-    
-    pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
-        self.socket.send_to(buf, target).await
-    }
 }
 
 #[cfg(test)]
@@ -243,7 +170,7 @@ mod tests {
             bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
             ..Default::default()
         };
-        
+
         let socket = UdpSocket::bind(config).unwrap();
         let addr = socket.local_addr().unwrap();
         assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
@@ -254,12 +181,36 @@ mod tests {
     async fn test_dual_stack_socket() {
         let config = UdpSocketConfig {
             bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            dual_stack: true,
             ..Default::default()
         };
-        
-        let socket = create_dual_stack_socket(config).unwrap();
+
+        let socket = UdpSocket::bind(config).unwrap();
         let addr = socket.local_addr().unwrap();
-        // Should be IPv6 mapped address
+        // Should be an IPv6 (mapped) address.
         assert!(addr.is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn test_send_recv_loopback() {
+        let a = UdpSocket::bind(UdpSocketConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        let b = UdpSocket::bind(UdpSocketConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let b_addr = b.local_addr().unwrap();
+        let a_addr = a.local_addr().unwrap();
+
+        a.send_to(b"ping", b_addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let (n, from) = b.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        assert_eq!(from, a_addr);
     }
 }
