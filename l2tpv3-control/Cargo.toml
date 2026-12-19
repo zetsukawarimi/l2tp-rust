@@ -1,0 +1,18 @@
+[package]
+name = "l2tpv3-control"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+description = "L2TPv3 Control Plane State Machine"
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+l2tpv3-codec = { path = "../l2tpv3-codec" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[features]
+default = ["std"]
+std = []
