@@ -23,23 +23,39 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Ensure Android NDK
+      # The ubuntu-latest runner already ships an Android SDK (with cmdline-tools,
+      # platform-tools, platforms). We just need to accept licenses, ensure an
+      # NDK is present, and export ANDROID_NDK_HOME for cargo-ndk.
+      - name: Prepare Android SDK / NDK
         run: |
           set -e
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "Android SDK root: $SDK"
+
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1 || true)"
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found in $SDK"
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+
           NDK="$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
           if [ -z "$NDK" ]; then
-            echo "No NDK found; installing ndk;26.1.10909125"
-            yes | sdkmanager --licenses > /dev/null 2>&1 || true
-            sdkmanager "ndk;26.1.10909125"
+            echo "No NDK present; installing ndk;26.1.10909125"
+            "$SDKMANAGER" "ndk;26.1.10909125"
             NDK="$SDK/ndk/26.1.10909125"
           fi
           echo "Using NDK: $NDK"
           echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+
+          # Best-effort: make sure platform + build-tools for API 34 exist.
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" || true
 
       - name: Set up Rust toolchain (Android targets)
         uses: dtolnay/rust-toolchain@stable

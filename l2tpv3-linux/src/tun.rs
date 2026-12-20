@@ -16,12 +16,18 @@ use tracing::warn;
 
 use crate::tun_adapter::TunAdapter;
 
-// ioctl constants from linux/if_tun.h
+// ioctl constants from linux/if_tun.h. The request type differs per libc:
+// glibc uses `c_ulong`, Android (bionic) uses `c_int`.
+#[cfg(target_os = "android")]
+type IoctlReq = libc::c_int;
+#[cfg(not(target_os = "android"))]
+type IoctlReq = libc::c_ulong;
+
 const IFNAMSIZ: usize = 16;
-const TUNSETIFF: libc::c_ulong = 0x400454CA; // _IOW('T', 202, int)
-const TUNSETPERSIST: libc::c_ulong = 0x400454CB; // _IOW('T', 203, int)
-const TUNSETOWNER: libc::c_ulong = 0x400454CC; // _IOW('T', 204, int)
-const TUNSETGROUP: libc::c_ulong = 0x400454CD; // _IOW('T', 206, int)
+const TUNSETIFF: IoctlReq = 0x400454CA; // _IOW('T', 202, int)
+const TUNSETPERSIST: IoctlReq = 0x400454CB; // _IOW('T', 203, int)
+const TUNSETOWNER: IoctlReq = 0x400454CC; // _IOW('T', 204, int)
+const TUNSETGROUP: IoctlReq = 0x400454CD; // _IOW('T', 206, int)
 const IFF_TUN: i16 = 0x0001;
 const IFF_TAP: i16 = 0x0002;
 const IFF_NO_PI: i16 = 0x1000;
