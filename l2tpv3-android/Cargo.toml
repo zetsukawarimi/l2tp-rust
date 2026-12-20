@@ -1,0 +1,16 @@
+[package]
+name = "l2tpv3-android"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "L2TPv3 Android client core: JNI bridge + engine integration over a VpnService TUN fd"
+
+[lib]
+# cdylib -> the .so loaded by the Android app; rlib -> usable from Rust tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+l2tpv3-linux = { path = "../l2tpv3-linux" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+jni = "0.21"

@@ -1,0 +1,12 @@
+[package]
+name = "l2tpv3-codec"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+description = "L2TPv3 (RFC 3931) codec - control/data message headers, AVPs, and Default L2-Specific Sublayer"
+
+[dependencies]
+bytes = { workspace = true }
+bitflags = { workspace = true }
+thiserror = { workspace = true }

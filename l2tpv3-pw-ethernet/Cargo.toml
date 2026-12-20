@@ -1,0 +1,11 @@
+[package]
+name = "l2tpv3-pw-ethernet"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+description = "L2TPv3 Ethernet pseudowire payload processing (IANA PW type 0x0005)"
+
+[dependencies]
+bytes = { workspace = true }
+l2tpv3-codec = { path = "../l2tpv3-codec" }

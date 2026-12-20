@@ -1,0 +1,21 @@
+[package]
+name = "l2tpv3-linux"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+description = "L2TPv3 Linux userspace transport - UDP sockets, TUN/TAP, control connection, sessions, event loop"
+
+[dependencies]
+bytes = { workspace = true }
+tokio = { workspace = true }
+socket2 = { workspace = true }
+tracing = { workspace = true }
+rand = { workspace = true }
+libc = { workspace = true }
+hostname = "0.3"
+l2tpv3-codec = { path = "../l2tpv3-codec" }
+l2tpv3-pw-ethernet = { path = "../l2tpv3-pw-ethernet" }
+
+[dev-dependencies]
+tokio = { workspace = true }

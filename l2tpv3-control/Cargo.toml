@@ -1,0 +1,11 @@
+[package]
+name = "l2tpv3-control"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+description = "L2TPv3 control plane - codec re-exports and abstract control-connection states"
+
+[dependencies]
+bytes = { workspace = true }
+l2tpv3-codec = { path = "../l2tpv3-codec" }
