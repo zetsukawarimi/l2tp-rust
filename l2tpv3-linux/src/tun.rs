@@ -9,8 +9,12 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::Arc;
 
+use bytes::Bytes;
 use tracing::warn;
+
+use crate::tun_adapter::TunAdapter;
 
 // ioctl constants from linux/if_tun.h
 const IFNAMSIZ: usize = 16;
@@ -387,6 +391,69 @@ impl TunInterface {
             Err(io::Error::last_os_error())
         } else {
             Ok(ret as usize)
+        }
+    }
+}
+
+/// The engine's local frame endpoint: either a TAP interface (Ethernet frames,
+/// as on desktop Linux) or a TUN file descriptor bridged to Ethernet (as
+/// provided by Android's `VpnService`, which yields IP packets).
+///
+/// The engine treats both uniformly: it reads tunnel-bound frames with
+/// [`read`](Self::read) and delivers tunnel frames with
+/// [`deliver_from_tunnel`](Self::deliver_from_tunnel).
+#[derive(Clone)]
+pub enum LocalIface {
+    /// A TAP interface carrying Ethernet frames (desktop Linux).
+    Tap(Arc<TunInterface>),
+    /// A TUN fd bridged to Ethernet via [`TunAdapter`] (Android).
+    Tun(Arc<TunAdapter>),
+}
+
+impl LocalIface {
+    /// The fd the engine polls for readability.
+    pub fn fd(&self) -> RawFd {
+        match self {
+            LocalIface::Tap(t) => t.fd(),
+            LocalIface::Tun(a) => a.fd(),
+        }
+    }
+
+    /// Read one tunnel-bound frame into `buf`; returns its length.
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            LocalIface::Tap(t) => t.read(buf),
+            LocalIface::Tun(a) => a.read_frame(buf),
+        }
+    }
+
+    /// Deliver a frame received from the tunnel to the local side.
+    ///
+    /// Returns `Some(frame)` when a frame should be injected back into the
+    /// tunnel (currently only an ARP reply from the TUN adapter); the TAP just
+    /// writes the frame and returns `None`.
+    pub fn deliver_from_tunnel(&self, frame: &[u8]) -> io::Result<Option<Bytes>> {
+        match self {
+            LocalIface::Tap(t) => t.write(frame).map(|_| None),
+            LocalIface::Tun(a) => a.deliver_from_tunnel(frame),
+        }
+    }
+
+    /// MTU used to size the reader buffer.
+    pub fn mtu(&self) -> usize {
+        match self {
+            LocalIface::Tap(t) => t.mtu(),
+            // The TUN MTU is chosen by the peer (VpnService); size the reader
+            // for jumbo frames so nothing is truncated.
+            LocalIface::Tun(_) => 9000,
+        }
+    }
+
+    /// Human-readable description for logs.
+    pub fn describe(&self) -> String {
+        match self {
+            LocalIface::Tap(t) => format!("TAP {}", t.name()),
+            LocalIface::Tun(_) => "TUN adapter (Android)".to_string(),
         }
     }
 }

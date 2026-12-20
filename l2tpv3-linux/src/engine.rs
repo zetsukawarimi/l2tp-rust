@@ -22,8 +22,8 @@ use l2tpv3_pw_ethernet::EthernetPwConfig;
 use crate::control::{spawn_maintenance, ControlConnection, ControlConnectionConfig};
 use crate::session::{DataSession, SessionManager};
 use crate::{
-    random_cookie, ControlCommand, EngineConfig, EngineEvent, EngineHandle, SessionCommand,
-    TunConfig, TunInterface, UdpSocket, UdpSocketConfig,
+    random_cookie, ControlCommand, EngineConfig, EngineEvent, EngineHandle, LocalIface,
+    SessionCommand, TunAdapter, TunConfig, TunInterface, UdpSocket, UdpSocketConfig,
 };
 
 /// Maximum UDP datagram size we handle (jumbo frames + overhead).
@@ -42,7 +42,9 @@ fn is_transient_io_error(err: &std::io::Error) -> bool {
 pub struct L2tpEngine {
     config: EngineConfig,
     socket: Arc<UdpSocket>,
-    tap: Option<Arc<TunInterface>>,
+    /// Local frame endpoint: a TAP interface (desktop) or a TUN adapter
+    /// (Android). `None` when running without a local interface.
+    local: Option<LocalIface>,
     tap_stop: Arc<AtomicBool>,
 
     // Control connections, keyed by local control connection ID.
@@ -84,10 +86,18 @@ impl L2tpEngine {
         };
         let socket = Arc::new(UdpSocket::bind(socket_config)?);
 
-        // Create the TAP interface only when requested. The interface is
-        // non-persistent: it is created now and destroyed automatically
-        // when the engine (and this object) is dropped.
-        let tap = if config.tap_name.is_some() {
+        // Create the local frame endpoint. An external TUN fd (Android
+        // VpnService) takes precedence and is bridged to Ethernet via the TUN
+        // adapter; otherwise create a TAP interface when requested. The TAP is
+        // non-persistent: created now, destroyed automatically when this
+        // engine (and this object) is dropped.
+        let local = if let Some(fd) = config.tun_fd {
+            let ip = config.tun_ip.ok_or("tun_fd requires tun_ip")?;
+            let mac = config.tun_mac.ok_or("tun_fd requires tun_mac")?;
+            Some(LocalIface::Tun(Arc::new(TunAdapter::new(
+                fd, ip, mac,
+            ))))
+        } else if config.tap_name.is_some() {
             let tun_config = TunConfig {
                 name: config.tap_name.clone(),
                 mtu: config.tap_mtu,
@@ -98,7 +108,9 @@ impl L2tpEngine {
                 owner: None,
                 group: None,
             };
-            Some(Arc::new(TunInterface::new(tun_config)?))
+            Some(LocalIface::Tap(Arc::new(TunInterface::new(
+                tun_config,
+            )?)))
         } else {
             None
         };
@@ -112,7 +124,7 @@ impl L2tpEngine {
         Ok(Self {
             config,
             socket,
-            tap,
+            local,
             tap_stop: Arc::new(AtomicBool::new(false)),
             control_connections: RwLock::new(HashMap::new()),
             session_managers: RwLock::new(HashMap::new()),
@@ -163,22 +175,24 @@ impl L2tpEngine {
         mut self,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!("starting L2TPv3 engine on {}", self.config.bind_addr);
-        if let Some(tap) = &self.tap {
-            match &self.config.tap_ipv4 {
+        match &self.local {
+            Some(LocalIface::Tap(t)) => match &self.config.tap_ipv4 {
                 Some(ip) => info!(
                     "TAP interface {} (MTU {}, IPv4 {}) — destroyed on shutdown",
-                    tap.name(),
-                    tap.mtu(),
+                    t.name(),
+                    t.mtu(),
                     ip
                 ),
                 None => info!(
                     "TAP interface {} (MTU {}) — destroyed on shutdown",
-                    tap.name(),
-                    tap.mtu()
+                    t.name(),
+                    t.mtu()
                 ),
+            },
+            Some(LocalIface::Tun(_)) => {
+                info!("TUN adapter — bridging IP (TUN fd) <-> Ethernet pseudowire");
             }
-        } else {
-            info!("no TAP interface (frames surfaced as events only)");
+            None => info!("no local interface (frames surfaced as events only)"),
         }
 
         // TAP receive loop: a reader thread forwards frames into the engine
@@ -191,14 +205,14 @@ impl L2tpEngine {
         // treated as fatal: a dying reader thread would stop draining the
         // fd, overflowing the kernel TAP queue (tx_drops) and silently
         // killing all traffic in this direction.
-        if let Some(tap) = self.tap.clone() {
+        if let Some(local) = self.local.clone() {
             let event_tx = self.event_tx.clone();
             let stop = self.tap_stop.clone();
             std::thread::Builder::new()
                 .name("l2tp-tap-rx".into())
                 .spawn(move || {
-                    let mut buf = vec![0u8; tap.mtu().max(1518) + 64];
-                    let fd = tap.fd();
+                    let mut buf = vec![0u8; local.mtu().max(1518) + 64];
+                    let fd = local.fd();
                     while !stop.load(Ordering::Relaxed) {
                         // Wait for readability with a 100ms timeout so the
                         // stop flag is checked regularly.
@@ -219,7 +233,7 @@ impl L2tpEngine {
                         if pr == 0 {
                             continue; // timeout — recheck the stop flag
                         }
-                        match tap.read(&mut buf) {
+                        match local.read(&mut buf) {
                             Ok(0) => continue,
                             Ok(n) => {
                                 let frame = Bytes::copy_from_slice(&buf[..n]);
@@ -326,13 +340,20 @@ impl L2tpEngine {
                 self.handle_tap_frame(frame).await;
             }
             EngineEvent::EthernetRx { session_id: _, frame } => {
-                // Frame arrived from the tunnel -> write to TAP.
-                if let Some(tap) = &self.tap {
-                    if let Err(e) = tap.write(&frame) {
-                        error!("TAP write error: {}", e);
+                // Frame arrived from the tunnel -> deliver to the local
+                // interface. The TUN adapter may hand back a frame to inject
+                // into the tunnel (an ARP reply); the TAP simply writes it.
+                if let Some(local) = &self.local {
+                    match local.deliver_from_tunnel(&frame) {
+                        Ok(Some(reply)) => {
+                            // Inject the reply (e.g. ARP) back into the tunnel.
+                            self.handle_tap_frame(reply).await;
+                        }
+                        Ok(None) => {}
+                        Err(e) => error!("local interface write error: {}", e),
                     }
                 } else {
-                    debug!(len = frame.len(), "Ethernet frame received (no TAP attached)");
+                    debug!(len = frame.len(), "Ethernet frame received (no local interface)");
                 }
             }
             EngineEvent::ControlConnected { tunnel_id, peer_addr } => {

@@ -14,6 +14,7 @@ pub mod engine;
 pub mod session;
 pub mod socket;
 pub mod tun;
+pub mod tun_adapter;
 
 // Re-export core codec types for convenience.
 pub use bytes::{Bytes, BytesMut};
@@ -32,7 +33,8 @@ pub use tokio::sync::mpsc;
 pub use crate::socket::{UdpSocket, UdpSocketConfig};
 
 // TUN/TAP types.
-pub use crate::tun::{TunConfig, TunInterface};
+pub use crate::tun::{LocalIface, TunConfig, TunInterface};
+pub use crate::tun_adapter::TunAdapter;
 
 // Control connection types.
 pub use crate::control::{ControlConnection, ControlConnectionConfig, ConnectionState};
@@ -147,6 +149,16 @@ pub struct EngineConfig {
     /// IPv4 address assigned to the TAP interface (CIDR notation,
     /// e.g. "10.0.0.1/24"). Removed automatically when the engine stops.
     pub tap_ipv4: Option<String>,
+    /// External TUN file descriptor (IP-only), as provided by Android's
+    /// `VpnService`. When set, the engine bridges this fd to the Ethernet
+    /// pseudowire via the TUN adapter instead of creating a TAP interface.
+    /// Takes precedence over `tap_name`.
+    pub tun_fd: Option<std::os::fd::RawFd>,
+    /// This end's IPv4 address for the TUN adapter (used for ARP replies and
+    /// as the Ethernet source). Required when `tun_fd` is set.
+    pub tun_ip: Option<[u8; 4]>,
+    /// This end's MAC address for the TUN adapter. Required when `tun_fd` is set.
+    pub tun_mac: Option<[u8; 6]>,
     /// Automatically establish a session after initiating a control
     /// connection (the connecting side sends ICRQ).
     pub auto_session: bool,
@@ -170,6 +182,9 @@ impl Default for EngineConfig {
             tap_name: None,
             tap_mtu: 9000,
             tap_ipv4: None,
+            tun_fd: None,
+            tun_ip: None,
+            tun_mac: None,
             auto_session: true,
         }
     }
@@ -297,6 +312,22 @@ impl EngineBuilder {
     /// stops (the non-persistent interface is destroyed).
     pub fn tap_ipv4(mut self, cidr: String) -> Self {
         self.config.tap_ipv4 = Some(cidr);
+        self
+    }
+
+    /// Terminate the pseudowire on an external TUN file descriptor (IP-only),
+    /// bridging it to Ethernet via the TUN adapter. This is the Android path:
+    /// `VpnService` owns the interface and hands us the fd. `ip` and `mac`
+    /// identify this end (used for ARP replies and the Ethernet source).
+    pub fn tun_fd(
+        mut self,
+        fd: std::os::fd::RawFd,
+        ip: [u8; 4],
+        mac: [u8; 6],
+    ) -> Self {
+        self.config.tun_fd = Some(fd);
+        self.config.tun_ip = Some(ip);
+        self.config.tun_mac = Some(mac);
         self
     }
 
