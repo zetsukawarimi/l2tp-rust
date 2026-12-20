@@ -7,6 +7,7 @@ members = [
     "l2tpv3-pw-ethernet",
     "l2tpv3-linux",
     "l2tpv3-example",
+    "l2tpv3-android",
 ]
 exclude = ["target"]
 
