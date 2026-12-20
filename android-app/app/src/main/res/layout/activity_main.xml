@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="20dp"
+    android:gravity="top|center_horizontal">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="L2TPv3 Client"
+        android:textSize="22sp"
+        android:textStyle="bold"
+        android:layout_marginBottom="16dp" />
+
+    <EditText
+        android:id="@+id/server_host"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="Server host"
+        android:text="192.168.1.100"
+        android:inputType="textUri" />
+
+    <EditText
+        android:id="@+id/server_port"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="Port"
+        android:text="1701"
+        android:inputType="number" />
+
+    <EditText
+        android:id="@+id/local_ip"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="Local TUN IP (CIDR not needed)"
+        android:text="10.0.0.2"
+        android:inputType="text" />
+
+    <EditText
+        android:id="@+id/local_mac"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="Local MAC"
+        android:text="02:00:00:00:00:02"
+        android:inputType="text" />
+
+    <Button
+        android:id="@+id/button_connect"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Connect"
+        android:layout_marginTop="16dp" />
+
+    <TextView
+        android:id="@+id/status"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:text="Disconnected"
+        android:textSize="16sp" />
+
+</LinearLayout>
